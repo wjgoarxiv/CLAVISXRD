@@ -360,17 +360,36 @@ impl MdAverageF {
     }
 }
 
-/// Hold the Uiso of a method-A table in a project: `{project, applied}`.
-#[wasm_bindgen]
-pub fn apply_md_uiso(project_json: &str, table: JsValue) -> Result<JsValue, JsError> {
-    let table: Table = serde_wasm_bindgen::from_value(table).map_err(|e| JsError::new(&format!("table: {e}")))?;
-    let mut project = Project::from_json(project_json).map_err(fail)?;
-    let applied = apply::apply_md_uiso(&mut project, &table).map_err(fail)?;
+fn project_and(project: &Project, key: &str, value: JsValue) -> Result<JsValue, JsError> {
     let out = js_sys::Object::new();
-    for (key, value) in [("project", crate::wasm::project_to_js(&project)?), ("applied", to_js(&applied)?)] {
+    for (key, value) in [("project", crate::wasm::project_to_js(project)?), (key, value)] {
         js_sys::Reflect::set(&out, &key.into(), &value).map_err(|e| JsError::new(&format!("{e:?}")))?;
     }
     Ok(out.into())
+}
+
+/// Put the Uiso of a method-A table into a project: `{project, applied}`. `options` is
+/// `{mode: "hold" | "start" | "limit", width: {relative: w} | {absolute: w}}`; without it the
+/// values are held, as before. `applied` says which parameters got which value and how, and is
+/// what `release_md_uiso` takes.
+#[wasm_bindgen]
+pub fn apply_md_uiso(project_json: &str, table: JsValue, options: JsValue) -> Result<JsValue, JsError> {
+    let table: Table = serde_wasm_bindgen::from_value(table).map_err(|e| JsError::new(&format!("table: {e}")))?;
+    let options: apply::ApplyOptions = self::options(options)?;
+    let mut project = Project::from_json(project_json).map_err(fail)?;
+    let applied = apply::apply_md_uiso_with(&mut project, &table, &options).map_err(fail)?;
+    project_and(&project, "applied", to_js(&applied)?)
+}
+
+/// Take back the hold or the windows of an `applied` that `apply_md_uiso` returned:
+/// `{project, released}`. The MD values stay as the start of a refinement; with `restore` true the
+/// Uiso from before come back.
+#[wasm_bindgen]
+pub fn release_md_uiso(project_json: &str, applied: JsValue, restore: Option<bool>) -> Result<JsValue, JsError> {
+    let applied: apply::Applied = serde_wasm_bindgen::from_value(applied).map_err(|e| JsError::new(&format!("applied: {e}")))?;
+    let mut project = Project::from_json(project_json).map_err(fail)?;
+    let released = apply::release_md_uiso(&mut project, &applied, restore.unwrap_or(false)).map_err(fail)?;
+    project_and(&project, "released", to_js(&released)?)
 }
 
 /// The typical pose of each guest in its cage, over the frames of one or more runs.

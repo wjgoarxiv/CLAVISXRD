@@ -10,9 +10,10 @@ use serde_json::json;
 
 use crate::cif::ueq;
 use crate::data::pseudo_data::PSEUDO;
-use crate::refine::forward::Forward;
+use crate::refine::forward::{peak_position, run_reflections, Forward};
 use crate::refine::model::{cell_to_a, laue_ties, Histogram, InstrumentParams, Phase, Project};
 use crate::refine::params::{site_basis, ParamId};
+use crate::refine::quant::weight_fractions;
 use crate::refine::session::observed;
 use crate::scatter::Species;
 use crate::symmetry::{expand_site, space_group, SymOp};
@@ -176,6 +177,153 @@ pub fn csv(project: &Project) -> Result<String, String> {
     for i in 0..obs.x.len() {
         let (o, y) = (obs.y[i], c.ycalc[i]);
         out += &format!("{},{o},{y},{},{},{}\n", obs.x[i], c.ybkg[i], o - y, 1.0 / obs.w[i].sqrt());
+    }
+    Ok(out)
+}
+
+/// One reflection of a phase with the pattern as it is calculated now.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ReflectionRow {
+    pub hkl: [i32; 3],
+    /// Laue-equivalent indices, Friedel pairs included.
+    pub multiplicity: f64,
+    /// Å.
+    pub d: f64,
+    /// Degrees 2θ of Kα1 with the zero and displacement of the histogram, or µs.
+    pub position: f64,
+    /// |F|² the pattern assigns to the reflection: the calculated one times the profile-weighted
+    /// mean of observed over calculated intensity under its peak (Rietveld's partition, GSAS-II's
+    /// `GetFobsSq`). Overlapping reflections share the observed intensity as the model does, so
+    /// these are biased towards the model.
+    pub f2_obs: f64,
+    pub f2_calc: f64,
+}
+
+/// The reflections of one phase and its Bragg agreement factors.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct PhaseReflections {
+    pub phase: String,
+    /// Σ|F²obs − F²calc| / ΣF²obs over the reflections with F²obs > 0, percent (GSAS-II's RF²).
+    pub rf2: Option<f64>,
+    /// Σ|Fobs − Fcalc| / ΣFobs over the same reflections, percent (GSAS-II's RF).
+    pub rf: Option<f64>,
+    /// How many reflections the two factors count.
+    pub counted: usize,
+    pub reflections: Vec<ReflectionRow>,
+}
+
+/// Every phase's reflections inside the limits with observed and calculated |F|², and the Bragg
+/// R factors of each phase. Needs the points of a constant-wavelength pattern.
+pub fn reflections(project: &Project) -> Result<Vec<PhaseReflections>, String> {
+    let obs = observed(&project.histogram)?;
+    let lists = run_reflections(project)?;
+    let mut forward = Forward::new(project, obs.x.clone())?;
+    let extracted = forward.extract(project, &obs.y)?;
+    let mut out = Vec::with_capacity(project.phases.len());
+    for (i, ph) in project.phases.iter().enumerate() {
+        let calc = forward.intensities(project, i)?;
+        let a = cell_to_a(&ph.cell)?;
+        let rows: Vec<ReflectionRow> = lists[i]
+            .iter()
+            .zip(calc.iter().zip(&extracted[i]))
+            .map(|(r, (&f2_calc, &f2_obs))| {
+                let d = crate::refine::forward::d_from_a(&a, r.hkl);
+                ReflectionRow { hkl: r.hkl, multiplicity: r.mult, d, position: peak_position(&project.histogram, d), f2_obs, f2_calc }
+            })
+            .collect();
+        let counted: Vec<&ReflectionRow> = rows.iter().filter(|r| r.f2_obs > 0.0 && r.f2_obs.is_finite() && r.f2_calc.is_finite()).collect();
+        let sum2: f64 = counted.iter().map(|r| r.f2_obs).sum();
+        let sum1: f64 = counted.iter().map(|r| r.f2_obs.sqrt()).sum();
+        let rf2 = (sum2 > 0.0).then(|| 100.0 * counted.iter().map(|r| (r.f2_obs - r.f2_calc).abs()).sum::<f64>() / sum2);
+        let rf = (sum1 > 0.0).then(|| 100.0 * counted.iter().map(|r| (r.f2_obs.sqrt() - r.f2_calc.max(0.0).sqrt()).abs()).sum::<f64>() / sum1);
+        out.push(PhaseReflections { phase: ph.name.clone(), rf2, rf, counted: counted.len(), reflections: rows });
+    }
+    Ok(out)
+}
+
+/// The reflections of every phase as CSV: phase, h, k, l, multiplicity, d, position, observed and
+/// calculated |F|².
+pub fn reflections_csv(project: &Project) -> Result<String, String> {
+    let first = if project.histogram.instrument.tof.is_some() { "tof" } else { "two_theta" };
+    let mut out = format!("phase,h,k,l,multiplicity,d,{first},f2_obs,f2_calc\n");
+    for ph in reflections(project)? {
+        for r in &ph.reflections {
+            out += &format!("{},{},{},{},{},{:.5},{:.4},{:.6e},{:.6e}\n", word(&ph.phase), r.hkl[0], r.hkl[1], r.hkl[2], r.multiplicity, r.d, r.position, r.f2_obs, r.f2_calc);
+        }
+    }
+    Ok(out)
+}
+
+/// The refinement as a powder CIF (pdCIF): one block with the agreement factors and the measured,
+/// calculated and background pattern, then one block per phase with its structure
+/// ([`cif`]), weight fraction, Bragg R factors and reflections. The data names are those of
+/// GSAS-II's CIF export. Needs the points of a constant-wavelength pattern.
+pub fn powder_cif(project: &Project) -> Result<String, String> {
+    let h = &project.histogram;
+    if h.instrument.tof.is_some() {
+        return Err("the powder CIF is written for constant-wavelength patterns".into());
+    }
+    let obs = observed(h)?;
+    let c = Forward::new(project, obs.x.clone())?.calc(project)?;
+    let n = obs.x.len();
+    let (mut wd2, mut wy2, mut ad, mut ay) = (0.0, 0.0, 0.0, 0.0);
+    for i in 0..n {
+        let d = obs.y[i] - c.ycalc[i];
+        wd2 += obs.w[i] * d * d;
+        wy2 += obs.w[i] * obs.y[i] * obs.y[i];
+        ad += d.abs();
+        ay += obs.y[i].abs();
+    }
+    let refined = project.last_fit.as_ref().map_or(0, |f| f.parameters.len());
+    let free = n.saturating_sub(refined).max(1) as f64;
+    let (rwp, rp, rexp) = ((wd2 / wy2).sqrt(), ad / ay, (free / wy2).sqrt());
+    let block = |name: &str| -> String { name.chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '_' }).collect() };
+    let id = block(if project.name.is_empty() { "refinement" } else { &project.name });
+    let mut out = format!("data_{id}_pattern\n_audit_creation_method {}\n", word(&format!("CLAVISXRD {}", env!("CARGO_PKG_VERSION"))));
+    out += &format!("_pd_block_id {id}_pattern\n_pd_calc_method 'Rietveld Refinement'\n");
+    out += &format!("_diffrn_radiation_probe {}\n", if h.instrument.kind == "PXC" { "x-ray" } else { "neutron" });
+    match (h.instrument.lam2, h.instrument.i2_i1) {
+        (Some(l2), Some(ratio)) => {
+            out += &format!("loop_\n_diffrn_radiation_wavelength\n_diffrn_radiation_wavelength_wt\n_diffrn_radiation_wavelength_id\n{} 1.0 1\n{l2} {ratio} 2\n", h.instrument.lam);
+        }
+        _ => out += &format!("_diffrn_radiation_wavelength {}\n", h.instrument.lam),
+    }
+    out += &format!("_pd_proc_ls_prof_R_factor {:.5}\n_pd_proc_ls_prof_wR_factor {:.5}\n_pd_proc_ls_prof_wR_expected {:.5}\n", rp, rwp, rexp);
+    out += &format!("_refine_ls_goodness_of_fit_all {:.4}\n_refine_ls_number_parameters {refined}\n", (wd2 / free).sqrt());
+    out += &format!("_pd_meas_2theta_range_min {:.5}\n_pd_meas_2theta_range_max {:.5}\n_pd_meas_number_of_points {n}\n_pd_proc_number_of_points {n}\n", obs.x[0], obs.x[n - 1]);
+    out += "loop_\n_pd_phase_block_id\n";
+    for ph in &project.phases {
+        out += &format!("{id}_{}\n", block(&ph.name));
+    }
+    out += "loop_\n_pd_meas_2theta_scan\n_pd_meas_intensity_total\n_pd_calc_intensity_total\n_pd_proc_intensity_bkg_calc\n_pd_proc_ls_weight\n";
+    for i in 0..n {
+        out += &format!("{:.5} {:.4} {:.4} {:.4} {:.6e}\n", obs.x[i], obs.y[i], c.ycalc[i], c.ybkg[i], obs.w[i]);
+    }
+    let fractions = weight_fractions(project, None).ok();
+    let tables = reflections(project)?;
+    for (p, ph) in project.phases.iter().enumerate() {
+        // The structure block of the phase, under a name that says which refinement it is of.
+        let structure = cif(project, p)?;
+        let body = structure.split_once('\n').map_or("", |x| x.1);
+        out += &format!("\ndata_{id}_{}\n_pd_block_id {id}_{}\n_pd_block_diffractogram_id {id}_pattern\n", block(&ph.name), block(&ph.name));
+        out += body;
+        if let Some(f) = fractions.as_ref().and_then(|f| f.get(p)) {
+            out += &format!("_pd_phase_mass_% {:.3}\n", 100.0 * f.fraction);
+        }
+        let t = &tables[p];
+        if let Some(r) = t.rf {
+            out += &format!("_refine_ls_R_F_factor {:.5}\n", r / 100.0);
+        }
+        if let Some(r) = t.rf2 {
+            out += &format!("_refine_ls_R_Fsqd_factor {:.5}\n", r / 100.0);
+        }
+        out += &format!("_reflns_number_total {}\n", t.reflections.len());
+        if !t.reflections.is_empty() {
+            out += "loop_\n_refln_index_h\n_refln_index_k\n_refln_index_l\n_refln_F_squared_meas\n_refln_F_squared_calc\n_refln_d_spacing\n";
+            for r in &t.reflections {
+                out += &format!("{} {} {} {:.6e} {:.6e} {:.5}\n", r.hkl[0], r.hkl[1], r.hkl[2], r.f2_obs, r.f2_calc, r.d);
+            }
+        }
     }
     Ok(out)
 }

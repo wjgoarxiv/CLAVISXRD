@@ -19,7 +19,7 @@ use crate::refine::engine::{without_held, BackgroundRecord, Engine, Held, Outcom
 use crate::refine::forward::SCALE_FLOOR;
 use crate::refine::gates::{convergence_class, given_outside, warnings as limit_warnings, widths_positive, Convergence, HostReference, State, Tracker};
 use crate::refine::lebail::LeBail;
-use crate::refine::lsq::{refine, Controls, Observed};
+use crate::refine::lsq::{refine, Controls, Fit, Observed};
 use crate::refine::model::{BackgroundPeak, Constraint, ProfileSource, Project};
 use crate::refine::nnls::{constrain_scale_sum, scale_start, ScaleStart};
 use crate::refine::params::ParamId;
@@ -586,6 +586,75 @@ fn tie_guest_uiso(project: &mut Project, p: usize) -> Result<bool, String> {
     Ok(tied)
 }
 
+/// Sentences for the cages whose guest Uiso a fit put above its limit and that ended held at a
+/// value inside it, or tied across the cages: their occupancy makes up for the displacement the
+/// limit kept out. `over` is the engine's record (phase, atom, largest value asked).
+fn uiso_ceiling_warnings(project: &Project, over: &[(usize, usize, f64)], held: &[Held], tied: &BTreeSet<usize>) -> Vec<String> {
+    let Some(max) = project.limits.guest_uiso.max else { return Vec::new() };
+    let mut out = Vec::new();
+    for (p, ph) in project.phases.iter().enumerate() {
+        let of_phase = |b: &String| b.strip_prefix("guest_uiso@").is_some_and(|rest| rest.split('/').next().and_then(|q| q.parse().ok()) == Some(p));
+        let loop_key = format!("{}:guest_", ph.name);
+        let ended_held = held.iter().any(|h| match h.code.as_str() {
+            "guest_uiso_max" => h.blocks.iter().any(of_phase),
+            "not_adopted" => h.blocks.iter().any(|b| b.strip_prefix(&loop_key).is_some_and(|f| f.contains('U'))),
+            _ => false,
+        });
+        if !(ended_held || tied.contains(&p)) {
+            continue;
+        }
+        let cages: Vec<&crate::refine::model::CageGroup> = project.cages.iter().filter(|g| g.phase == ph.name).collect();
+        let mut named: Vec<&str> = Vec::new();
+        for &(_, i, asked) in over.iter().filter(|(q, i, _)| *q == p && *i < ph.atoms.len()) {
+            let a = &ph.atoms[i];
+            let Some(g) = cages.iter().find(|g| g.atoms.contains(&a.label)) else { continue };
+            if named.contains(&g.cage.as_str()) {
+                continue;
+            }
+            named.push(&g.cage);
+            out.push(format!(
+                "cage occupancy of {}/{} ({}) is unreliable: a fit put the guest Uiso of {} at {asked:.3} Å², above its limit of {max} Å², so Uiso stayed at {:.3} Å² and the occupancy makes up for it; if so large a displacement is physical in this cage, raise the limit (limits.guest_uiso.max) and run again",
+                ph.name,
+                g.cage,
+                guest_name(g),
+                a.label,
+                a.uiso.unwrap_or(f64::NAN)
+            ));
+        }
+        let others: Vec<&str> = cages.iter().map(|g| g.cage.as_str()).filter(|c| !named.contains(c)).collect::<BTreeSet<_>>().into_iter().collect();
+        if tied.contains(&p) && !named.is_empty() && !others.is_empty() {
+            out.push(format!(
+                "guest Uiso of {} is tied across its cages after a fit put it above its limit of {max} Å² in {}: the cage occupancy of {}/{} is unreliable as well",
+                ph.name,
+                named.join(", "),
+                ph.name,
+                others.join(&format!(", {}/", ph.name))
+            ));
+        }
+    }
+    out
+}
+
+/// The sentence for standard uncertainties that are less than the joint Hessian at the end would
+/// give: it could not be evaluated, so the σ of the last stage stand in, or it leaves values
+/// undetermined (σ from the pseudo-inverse of a singular direction, or 0 for a value without effect).
+fn sigma_warning(report: &Result<Fit, String>) -> Option<String> {
+    match report {
+        Ok(f) => {
+            let lost: Vec<&str> = f.singular.iter().chain(&f.no_effect).map(String::as_str).collect();
+            (!lost.is_empty()).then(|| {
+                format!(
+                    "the joint Hessian of the standard uncertainties does not determine {}: their σ are not meaningful and the σ of the other values may be underestimated",
+                    lost.join(", ")
+                )
+            })
+        }
+        Err(why) => Some(format!(
+            "the joint Hessian of the standard uncertainties could not be evaluated ({why}): the σ shown are those of the last stage alone, so values it did not refine have none and the others may be underestimated"
+        )),
+    }
+}
+
 fn guest_stage(e: &mut Engine, s: &mut Structure, label: &str, g: usize, f: &str) -> Result<Outcome, String> {
     if f != "U" {
         let res = e.rietveld_stage(label, &guest_blocks(g, f, None))?;
@@ -885,6 +954,11 @@ pub fn run_routine(
     if let Some(why) = unusable {
         rec.notes.push(format!("the instrument widths were not physical, so they were taken from this sample instead; to use a calibration, load its instrument file ({})", why.message));
     }
+    if matches!(purpose, Purpose::Quantify | Purpose::Structure) {
+        for g in &start.cages {
+            rec.warnings.extend(crate::refine::guests::contact_message(&start, &g.phase, guest_name(g), &g.cage, &g.atoms)?);
+        }
+    }
     let step = crate::refine::background::step_of(&obs.x);
     if sample {
         start_sample_profile(&mut start, step);
@@ -919,6 +993,7 @@ pub fn run_routine(
         sample_lebail(&mut e, o, &declared, &mut rec)?
     };
     let mut recovery_notes = Vec::new();
+    let mut tied_phases = BTreeSet::new();
     match purpose {
         Purpose::Identify => rec.unexplained = unexplained(&mut e)?,
         Purpose::Irf => {}
@@ -1008,6 +1083,7 @@ pub fn run_routine(
                 rec.notes.push(format!("guest Uiso tied across the cages of {}", s.tied.iter().map(|&p| s.names[p].clone()).collect::<Vec<_>>().join(", ")));
             }
             recovery_notes = s.notes;
+            tied_phases = s.tied;
         }
     }
     rec.notes.extend(recovery_notes);
@@ -1056,6 +1132,7 @@ pub fn run_routine(
     let (stages, held) = (std::mem::take(&mut e.stages), std::mem::take(&mut e.held));
     let lebail = e.lebail.take();
     let held_uiso = std::mem::take(&mut e.held_uiso);
+    let over_limit = std::mem::take(&mut e.over_limit);
     drop(e);
 
     // σ of everything the routine refined, from one evaluation of the joint Hessian at the end.
@@ -1071,6 +1148,7 @@ pub fn run_routine(
             without_held(&mut vary, &held_uiso);
             refine(&mut fitted.clone(), obs, &vary, &Controls { max_cyc: 0, ..Controls::default() }, &mut |_| true)
         });
+        rec.warnings.extend(sigma_warning(&report));
         if let Ok(f) = report {
             fit = f;
         }
@@ -1086,6 +1164,7 @@ pub fn run_routine(
     rec.background.diagnostics = diagnostics(&obs.x, &obs.y, &sigma, &parts.background, &parts.bragg, &mask, &parts.positions);
     rec.warnings.extend(rec.background.diagnostics.flags.clone());
     rec.warnings.extend(limit_warnings(&fitted));
+    rec.warnings.extend(uiso_ceiling_warnings(&fitted, &over_limit, &held, &tied_phases));
     if matches!(purpose, Purpose::Quantify | Purpose::Structure) {
         rec.warnings.extend(given_outside(&fitted));
     }
@@ -1106,7 +1185,73 @@ pub fn run_routine(
 
 #[cfg(test)]
 mod tests {
-    use super::{of_stage, settled_over};
+    use super::{of_stage, settled_over, sigma_warning, uiso_ceiling_warnings};
+    use crate::refine::engine::Held;
+    use crate::refine::lsq::Fit;
+    use crate::refine::model::Project;
+    use std::collections::BTreeSet;
+
+    fn fit(singular: &[&str], no_effect: &[&str]) -> Fit {
+        Fit {
+            names: vec![":0:Scale".into()],
+            values: vec![1.0],
+            sigma: vec![0.1],
+            covariance: vec![vec![0.01]],
+            dependent: vec![],
+            warnings: vec![],
+            no_effect: no_effect.iter().map(|s| s.to_string()).collect(),
+            singular: singular.iter().map(|s| s.to_string()).collect(),
+            cycles: vec![],
+            chisq: 1.0,
+            rwp: 5.0,
+            rp: 5.0,
+            gof: 1.0,
+            converged: true,
+            aborted: false,
+            cancelled: false,
+            nobs: 10,
+            ycalc: vec![],
+            max_shift_esd: 0.0,
+        }
+    }
+
+    /// σ that may be too small are said: the joint Hessian failed, or it leaves values open.
+    #[test]
+    fn a_hessian_that_fails_or_leaves_values_open_is_a_warning() {
+        assert_eq!(sigma_warning(&Ok(fit(&[], &[]))), None);
+        let w = sigma_warning(&Ok(fit(&["0::AUiso:3"], &["0::Afrac:4"]))).unwrap();
+        assert!(w.contains("0::AUiso:3, 0::Afrac:4") && w.contains("may be underestimated"), "{w}");
+        let w = sigma_warning(&Err("singular matrix".into())).unwrap();
+        assert!(w.contains("singular matrix") && w.contains("last stage alone") && w.contains("may be underestimated"), "{w}");
+    }
+
+    /// The warning names the cage whose Uiso a fit put above the limit, only when that ended held
+    /// or tied, and the other cages of a tie.
+    #[test]
+    fn a_uiso_over_its_limit_is_named_with_its_cage_when_it_ended_held_or_tied() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/golden/refine/syn_si_ch4/start.json");
+        let p = Project::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let large = p.phases[0].atoms.iter().position(|a| a.label == "LMC").unwrap();
+        let over = [(0, large, 0.31)];
+        let held = |code: &str, block: &str| vec![Held { stage: "S04".into(), blocks: vec!["hist_scale".into(), block.into()], code: code.into(), reason: String::new() }];
+        let none = BTreeSet::new();
+        // Refined inside the limit later on: nothing to say.
+        assert!(uiso_ceiling_warnings(&p, &over, &[], &none).is_empty());
+        assert!(uiso_ceiling_warnings(&p, &over, &held("uiso_negative", "guest_uiso@0"), &none).is_empty());
+        assert!(uiso_ceiling_warnings(&p, &over, &held("guest_uiso_max", "guest_uiso@1/LC"), &none).is_empty(), "another phase");
+        assert!(uiso_ceiling_warnings(&p, &[], &held("guest_uiso_max", "guest_uiso@0"), &none).is_empty());
+        for held in [held("guest_uiso_max", "guest_uiso@0"), held("guest_uiso_max", "guest_uiso@0/LC"), held("not_adopted", "sI-CH4:guest_FU")] {
+            let w = uiso_ceiling_warnings(&p, &over, &held, &none);
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("cage occupancy of sI-CH4/LC") && w[0].contains("LMC at 0.310 Å²") && w[0].contains("limit of 0.2 Å²") && w[0].contains("unreliable"), "{}", w[0]);
+        }
+        let w = uiso_ceiling_warnings(&p, &over, &[], &BTreeSet::from([0]));
+        assert!(w.len() == 2 && w[1].contains("tied across its cages") && w[1].contains("sI-CH4/SC"), "{w:?}");
+        // Without a limit there is no ceiling.
+        let mut free = p.clone();
+        free.limits.guest_uiso.max = None;
+        assert!(uiso_ceiling_warnings(&free, &over, &held("guest_uiso_max", "guest_uiso@0"), &none).is_empty());
+    }
 
     /// A held entry is counted to its stage by the whole label, never by a longer phase name.
     #[test]

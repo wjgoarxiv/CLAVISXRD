@@ -6,10 +6,11 @@ import { Cancelled, type BuildRequest, type Engine, type FitResult, type ForceFi
 import { getLang, t, type Key } from "../i18n";
 import { AGENT_CLIS, DEFAULT_PORT, type AgentCli } from "../link";
 import { between, carry, catchUp, FORCE_FIELD_LABEL, FORCE_FIELDS, formula, frozenAfter, KJ_PER_KCAL, MOL_GUEST_ATOMS, MOL_GUEST_WATCH_MS, MOL_STEPS, MOL_TWEEN, newEditor, nextMolFrame, optimizeFrameDue, redo, remember, undo, type MolEditor } from "../molecule";
-import { cagesPerCell, engineNames, flaggedRecipe, FRAMEWORKS, guestAtoms, guestRows, hasPseudo, hydrateConstraints, parameters, parseInstprm, REFERENCE_CAGES, SEMI, setParameter, sigmas, stagedRecipe, tofInstprm } from "../params";
+import { cagesPerCell, engineNames, flaggedRecipe, FRAMEWORKS, guestAtoms, guestRows, hasPseudo, hydrateConstraints, isH, isHostO, parameters, parseInstprm, REFERENCE_CAGES, SEMI, setParameter, sigmas, stagedRecipe, tofInstprm } from "../params";
 import { buildMdRequest, clampUiso, CU_KA1, CU_KA2, KA2_RATIO, rangeFor, type SimRequest } from "../physics";
 import { DEFAULT_LIMITS, emptyProject, isTof, parseProject, points, withoutPoints, type Constraint, type Limit, type Phase, type ProfileSource, type Project } from "../project";
 import { PRESETS, type Preset } from "../prefs";
+import { RESULT_FORMATS, resultsFile, resultsReport, type FitRun, type ResultFormat, type ResultsReport, type SeriesSummary } from "../results";
 import type { Settings } from "../settings";
 import { tiffPreview } from "../tiff";
 import { builderError, quantities } from "../workflow";
@@ -65,6 +66,15 @@ const int = (description: string, more: object = {}): Schema => ({ type: "intege
 const bool = (description: string): Schema => ({ type: "boolean", description });
 const list = (items: Schema, description: string, more: object = {}): Schema => ({ type: "array", items, description, ...more }) as Schema;
 const obj = (properties: Record<string, Schema> = {}, required: string[] = []): ObjectSchema => ({ type: "object", properties, required, additionalProperties: false });
+
+/**
+ * The switches of a checked routine that are on, as the engine reads them. A single fit and a
+ * series take them from here, so a series runs the routine the single fit ran.
+ */
+export function routineOptions(app: Pick<App, "refineOrientation" | "refineBackground" | "fullCageAtOne" | "holdGuestUiso">, routine: string): Record<string, true> {
+  if (routine !== "structure") return {};
+  return { ...(app.refineOrientation && { refine_orientation: true as const }), ...(app.refineBackground && { refine_background: true as const }), ...(app.fullCageAtOne && { full_cage_at_one: true as const }), ...(app.holdGuestUiso && { hold_guest_uiso: true as const }) };
+}
 
 export function createCommands(app: App, host: Host) {
   const reg = new Registry<App>(() => app);
@@ -240,7 +250,7 @@ export function createCommands(app: App, host: Host) {
     app.fit.result = null;
     app.fit.error = null;
     app.search.result = null;
-    app.mdPoses = null;
+    app.mdPoses = app.poseApplied = app.uisoApplied = null;
     app.shownPattern = app.series.shown = app.widths = app.beforeFit = app.builderError = null;
     app.standard = 0;
     app.sites.clear();
@@ -383,13 +393,39 @@ export function createCommands(app: App, host: Host) {
       .map((p) => ({ name: p.name, label: p.label, value: p.value, sigma: sigma.get(p.name) ?? null, refine: flags.has(p.name), block: p.block }));
   });
 
-  define("get_results", "gProject", "Results of the last fit (Rwp, stages, cage occupancy, hydration number, weight fractions, warnings) and of the MD analysis. In occupancy, above_one marks a θ above 1 by more than its σ; phases in not_refined kept the occupancies they started with.", { entries: () => [] }, () => {
+  /** The last fit and the series with what they were run with; get_results and export_results both read this. */
+  function report(): ResultsReport {
+    const s = app.series;
+    const rows = seriesRows(s.rows);
+    const series: SeriesSummary | null = rows.length ? { routine: s.routine, carry: s.carry, options: { ...(s.orientation && { refine_orientation: true }), ...(s.background && { refine_background: true }), ...(s.atOne && { full_cage_at_one: true }), ...(s.holdUiso && { hold_guest_uiso: true }) }, carry_over_aborted: s.carryAborted, rows } : null;
+    // Bragg R factors of the model of the result against the pattern of the project; none for a pattern the engine cannot extract from.
+    let bragg: { phase: string; rf: number | null; rf2: number | null; counted: number }[] | null = null;
     const r = app.fit.result;
+    if (r && app.engine) {
+      try {
+        const model = { ...r.project, histogram: { ...r.project.histogram, data: project().histogram.data } };
+        bragg = app.engine.reflectionTable(JSON.stringify(model))?.map((x) => ({ phase: x.phase, rf: x.rf, rf2: x.rf2, counted: x.counted })) ?? null;
+      } catch {
+        bragg = null;
+      }
+    }
+    return resultsReport({ result: r, run: app.fit.run ?? null, version: app.engine?.version ?? null, uisoFromMd: app.uisoApplied, series, bragg, exported: new Date().toISOString() });
+  }
+
+  define("get_results", "gProject", "Results of the last fit (Rwp, Rp, Rexp, χ², GOF, stages, cage occupancy, hydration number, weight fractions, warnings; after a checked routine also its status with the verdict, the held blocks with their gate codes, notes, unexplained peaks and where the profile came from), the rows of the series, the provenance export_results writes (version, recipe, switches, limits, pose-search seed, wavelength, fit range, data file, times) and the MD analysis. In occupancy, above_one marks a θ above 1 by more than its σ; phases in not_refined kept the occupancies they started with. A value that is not known is null.", { entries: () => [] }, () => {
+    const r = app.fit.result;
+    const rep = report();
+    const f = rep.fit;
     return {
       running: !!app.fit.running,
-      fit: r && { rwp: r.rwp, rp: r.rp, gof: r.gof, nobs: r.nobs, converged: r.converged, cancelled: r.cancelled, warnings: r.warnings, occupancy: r.occupancy, not_refined: r.checked?.minor_structure ?? [], weight_fractions: r.weight_fractions, stages: r.stages.map((s) => ({ stage: s.stage, rwp: s.rwp, gof: s.gof, cycles: s.cycles, converged: s.converged })) },
+      fit: r && f && {
+        ...f.r_factors, converged: f.converged, cancelled: f.cancelled, status: f.verdict?.status ?? null, verdict: f.verdict?.text ?? null, held: f.held, warnings: r.warnings, notes: f.notes, unexplained: f.unexplained, profile_source: rep.provenance.profile_source,
+        occupancy: r.occupancy, not_refined: f.not_refined, weight_fractions: r.weight_fractions, phases: f.phases, uiso: f.uiso, stages: r.stages.map((s) => ({ stage: s.stage, rwp: s.rwp, gof: s.gof, cycles: s.cycles, converged: s.converged })),
+      },
       last_fit: r ? null : (project().last_fit ?? null),
       error: app.fit.error,
+      series: rep.series,
+      provenance: rep.provenance,
       md_uiso: app.uiso?.table ?? null,
       md_average: app.average && { frames: app.average.factors.frames, rwp: app.average.pattern?.rwp ?? null, warnings: app.average.warnings },
     };
@@ -1148,8 +1184,24 @@ export function createCommands(app: App, host: Host) {
     // Atoms were renumbered: flags and uncertainties under their old names no longer fit.
     next.refine = renumbered ? (before.refine ?? []).filter((n) => !/::[A-Za-z]+\d*:\d+$/.test(n)) : before.refine;
     if (renumbered) delete next.last_fit;
-    if (renumbered) app.beforeFit = null;
+    if (renumbered) app.beforeFit = app.poseApplied = null;
     app.store.replace(label, next);
+  }
+
+  /** Say so when a guest just placed or moved touches the host. It stays where it was put: the choice is the user's. */
+  function warnContact(phase: string, guests: { guest: string; cage: string }[]) {
+    const said: string[] = [];
+    for (const g of guests) {
+      let w: string | null = null;
+      try {
+        w = engine().guestContact(json(), phase, g.guest, g.cage);
+      } catch {
+        // A guest that is no cage group of its own has nothing to check.
+      }
+      if (w && !said.includes(w)) said.push(w);
+    }
+    for (const w of said) app.say("warn", w);
+    return said;
   }
 
   function molecule(name: string): Molecule {
@@ -1185,6 +1237,7 @@ export function createCommands(app: App, host: Host) {
         next = engine().placeGuest(bare(before), ph.name, a.cage, molecule(a.molecule), a.theta ?? 1, undefined, a.replace ?? false);
       }
       useModel(a.hypothesis ?? `guest ${a.molecule}`, before, next, true);
+      if (!a.hypothesis) warnContact(ph.name, [{ guest: a.molecule!, cage: a.cage! }]);
       app.say("info", a.hypothesis ? t("logHypothesis", { name: a.hypothesis, phase: ph.name }) : t("logGuestPlaced", { guest: a.molecule!, cage: a.cage!, phase: ph.name }));
       const at = a.phase ?? 0;
       const now = phaseAt(project(), at);
@@ -1196,7 +1249,7 @@ export function createCommands(app: App, host: Host) {
       if (removed) app.say("info", t("logGuestTaken", { ...names, n: removed }));
       else {
         const caged = guestAtoms(project(), at);
-        const loose = now.atoms.filter((x, i) => !caged.has(i) && !["O", "Wa", "H", "D"].includes(x.type)).length;
+        const loose = now.atoms.filter((x, i) => !caged.has(i) && !isHostO(x.type) && !isH(x.type)).length;
         if (loose) app.say("warn", t("logNotReplaced", { ...names, n: loose }));
       }
       return { guests, removed };
@@ -1282,6 +1335,8 @@ export function createCommands(app: App, host: Host) {
     },
   );
 
+  /** The undo step of apply_pose. */
+  const POSE_STEP = "guest pose";
   define("stop_search", "gFit", "Stop the running pose search; the best pose so far stays in the list.", { available: (a) => (a.search.running ? null : "whyNoSearch"), keywords: "stop cancel search 멈추기 탐색" }, () => {
     app.search.running?.cancel();
     return { stopping: true };
@@ -1322,7 +1377,13 @@ export function createCommands(app: App, host: Host) {
       }
       let next = before;
       for (const m of moves) next = engine().applyPose(bare(next), m.phase, m.guest, m.cage, m.pose);
-      useModel("guest pose", before, next, false);
+      useModel(POSE_STEP, before, next, false);
+      for (const m of moves) warnContact(m.phase, [m]);
+      // What repeats the search goes with the next fit into the results file; another kind of pose is no search.
+      const found = a.from === "search" ? app.search : null;
+      app.poseApplied = found?.result && found.target
+        ? { ...found.target, seed: found.result.seed, steps: found.options?.steps ?? null, restarts: found.options?.restarts ?? null, radius: found.options?.radius ?? null, start: found.options?.start ?? null, rank: a.rank ?? 0, rwp: found.result.ranked[a.rank ?? 0].rwp, reached: found.result.ranked[a.rank ?? 0].reached }
+        : null;
       for (const m of moves) app.say("info", t("logPoseApplied", { guest: m.guest, cage: m.cage, shift: shiftOf(m.pose).toFixed(2) }));
       return { applied: moves.map((m) => ({ guest: m.guest, cage: m.cage, shift: shiftOf(m.pose), pose: m.pose })) };
     },
@@ -1526,8 +1587,8 @@ export function createCommands(app: App, host: Host) {
     if (!recipe) throw new Error(`the engine has no recipe ${kind}`);
     // A checked routine has its own order and its own number of cycles.
     if (!routine) recipe = { ...stagedRecipe(start, recipe), max_cycles: app.maxCycles };
-    else if (kind === "structure" && (app.refineOrientation || app.refineBackground || app.fullCageAtOne || app.holdGuestUiso))
-      recipe = { ...recipe, options: { ...recipe.options, ...(app.refineOrientation && { refine_orientation: true }), ...(app.refineBackground && { refine_background: true }), ...(app.fullCageAtOne && { full_cage_at_one: true }), ...(app.holdGuestUiso && { hold_guest_uiso: true }) } };
+    const switches = routineOptions(app, kind);
+    if (Object.keys(switches).length) recipe = { ...recipe, options: { ...recipe.options, ...switches } };
     // The standard is fitted alone: a pattern of a standard holds no other phase.
     const standard = kind === "irf" ? phaseAt(start, a.standard ?? Math.min(app.standard, Math.max(start.phases.length - 1, 0))) : null;
     if (standard) {
@@ -1539,7 +1600,8 @@ export function createCommands(app: App, host: Host) {
     app.shownPattern = null;
     app.series.shown = null;
     // Starting over puts another state here; what this fit still sends is then dropped.
-    const state = (app.fit = { running: null, events: [], result: null, error: null } as typeof app.fit);
+    const run: FitRun = { recipe: kind, switches, options: recipe.options ?? null, max_cycles: routine ? null : app.maxCycles, standard: standard?.name ?? null, data_file: start.histogram.data.path ?? null, pose_search: app.poseApplied, started: new Date().toISOString(), finished: null };
+    const state = (app.fit = { running: null, events: [], result: null, error: null, run } as typeof app.fit);
     let last: FitResult | null = null;
     const job = engine().fit(JSON.stringify(input), recipe, (e) => {
       if (app.fit !== state) return;
@@ -1592,6 +1654,7 @@ export function createCommands(app: App, host: Host) {
     refined.refine = kind === "flagged" || standard ? start.refine : tableNames(refined, refined.refine ?? []);
     if (project() !== start) app.say("warn", t("logFitEdited"));
     app.store.replace("fit", refined);
+    run.finished = new Date().toISOString();
     app.fit.result = result;
     showResult(result);
     for (const name of [...app.sites.keys()]) keepSites(name);
@@ -1793,16 +1856,31 @@ export function createCommands(app: App, host: Host) {
     return { rows: r.table.rows, frames: r.table.frames, warnings: r.table.warnings };
   });
 
-  define("apply_md_uiso", "gMd", "Hold the Uiso of the MD table in the project (undo takes it back).", { available: needs((a) => !!a.uiso, "whyNoUiso"), keywords: "apply fix uiso md 고정" }, async () => {
-    const before = project();
-    const r = (await engine().trajectory({ kind: "apply", project: json(), table: app.uiso!.table }, () => {}).done) as { project: Project; applied: { phase: string; sites: string[]; followers: string[]; warnings: string[] } };
-    if (project() !== before) throw new Cancelled();
-    r.project.histogram.data = before.histogram.data;
-    app.store.replace("Uiso from MD", r.project);
-    for (const w of r.applied.warnings) app.say("warn", w);
-    app.say("info", t("logUisoApplied", { sites: r.applied.sites.join(", ") }));
-    return r.applied;
-  });
+  define<{ mode?: "hold" | "limit" | "start"; width?: number }>(
+    "apply_md_uiso",
+    "gMd",
+    "Put the guest Uiso of the MD table into the project (undo takes it back). mode says how they enter the next fit. hold (the default) keeps them fixed: a powder pattern rarely tells a guest's Uiso from its cage occupancy, and with Uiso held the occupancy is refined against it. limit refines each Uiso inside a window of the MD value times (1 ± width), width 0.5 at first: use it to see how far the occupancy moves when Uiso is let go a little. start only sets the values and refines them freely, for data that determine them. Classical MD has no zero-point motion, so its Uiso are low at low temperature.",
+    {
+      args: obj({ mode: str("How the values enter the fit; hold at first", { enum: ["hold", "limit", "start"] }), width: num("Half-width of the window of mode limit, as a fraction of each value; 0.5 at first", { exclusiveMinimum: 0, maximum: 2 }) }),
+      available: needs((a) => !!a.uiso, "whyNoUiso"),
+      keywords: "apply fix hold limit start uiso md 고정 범위 시작값",
+    },
+    async (a) => {
+      const before = project();
+      const mode = a.mode ?? "hold";
+      if (a.width !== undefined && mode !== "limit") throw new Error("width belongs to mode limit");
+      const options = mode === "limit" ? { mode, width: { relative: a.width ?? 0.5 } } : { mode };
+      const r = (await engine().trajectory({ kind: "apply", project: json(), table: app.uiso!.table, options }, () => {}).done) as { project: Project; applied: { phase: string; sites: string[]; followers: string[]; warnings: string[] } };
+      if (project() !== before) throw new Cancelled();
+      r.project.histogram.data = before.histogram.data;
+      app.store.replace("Uiso from MD", r.project);
+      // Only held values are "from MD" in the results file; the other modes leave them to the fit.
+      app.uisoApplied = mode === "hold" ? { phase: r.applied.phase, sites: [...r.applied.sites, ...r.applied.followers] } : null;
+      for (const w of r.applied.warnings) app.say("warn", w);
+      app.say("info", t(mode === "hold" ? "logUisoApplied" : mode === "limit" ? "logUisoLimited" : "logUisoStarted", { sites: r.applied.sites.join(", "), width: String(Math.round((a.width ?? 0.5) * 100)) }));
+      return { mode, ...r.applied };
+    },
+  );
 
   define<MdArgs>("md_average", "gMd", "Frame-averaged structure factors of the guests on the fixed host of a phase (method B).", {
     args: obj(mdOptions), available: (a) => hasTraj(a) ?? hasPhase(a) ?? mdFree(a), keywords: "structure factor average 구조 인자 평균",
@@ -1876,6 +1954,18 @@ export function createCommands(app: App, host: Host) {
     save(engine().exportInstprm(app.store.toJson()), "text/plain", `${base()}${project().histogram.profile_source === "sample-derived" ? "_sample-derived" : ""}.instprm`),
   );
   define("export_csv", "gExport", "Save observed, calculated, background and difference as CSV.", { available: (a) => hasData(a) ?? hasPhase(a), keywords: "csv save 저장" }, () => save(engine().exportCsv(json()), "text/csv", `${base()}_fit.csv`));
+  define("export_reflections", "gExport", "Save the reflections of every phase as CSV: h, k, l, multiplicity, d, position, and observed and calculated |F|² of the model as it is now. The observed |F|² share overlapping intensity as the model does (Rietveld's partition), so they lean towards the model.", { available: (a) => hasData(a) ?? hasPhase(a), keywords: "reflections hkl structure factors bragg csv 반사 구조인자 저장" }, () => save(engine().exportReflections(json()), "text/csv", `${base()}_reflections.csv`));
+  define("export_powder_cif", "gExport", "Save the refinement as one powder CIF (pdCIF) for deposition or a paper's supporting information: the measured, calculated and background pattern with Rp, Rwp, Rexp and GOF, and per phase the structure with its uncertainties, the weight fraction, the Bragg R factors and the reflections. Constant-wavelength patterns.", { available: (a) => hasData(a) ?? hasPhase(a), keywords: "powder cif pdcif deposit supporting information 분말 CIF 논문 저장" }, () => save(engine().exportPowderCif(json()), "chemical/x-cif", `${base()}_powder.cif`));
+  define<{ format?: ResultFormat }>("export_results", "gExport", "Save the results of the last fit with their provenance as one file: csv (one row per value, in full precision), json (the report get_results takes its values from, with the rows of a series when one has run) or md (a table for reading, σ in brackets on the last digits). It holds Rwp, Rp, Rexp, χ² and GOF; per phase the cell with σ, the weight fraction and the hydration number; θ with σ per cage and guest; Uiso with σ per atom and its source (refined, tied, held, MD or unknown); the status of a checked routine and every held block with its gate code and message; and the provenance: program version, recipe, switches, limits, the seed of a pose search that was applied, wavelength, fit range, data file and times. A value the fit did not give is left empty.", {
+    args: obj({ format: str("Format; csv when left out", { enum: [...RESULT_FORMATS] }) }),
+    available: (a) => (a.fit.result ? null : "whyNoResult"),
+    keywords: "results table report provenance occupancy uiso csv json markdown 결과 표 보고서 출처 저장",
+    entries: () => RESULT_FORMATS.map((f) => ({ title: t("cmdExportResults", { name: f === "md" ? "Markdown" : f.toUpperCase() }), args: { format: f } })),
+  }, (a) => {
+    const format = a.format ?? "csv";
+    const f = resultsFile(report(), format);
+    return save(f.text, f.type, `${base()}_results.${format}`);
+  });
   define<{ format?: string; width?: string; layout?: string; style?: string }>("export_figure", "gExport", "Save the plot as PNG (300 dpi), SVG or CSV.", {
     args: obj({ format: str("Format", { enum: ["png", "svg", "csv"] }), width: str("One or two columns", { enum: ["single", "double"] }), layout: str("Layout", { enum: ["overlay", "stack"] }), style: str("Style", { enum: ["journal", "theme"] }) }),
     available: () => (host.hasPlot() ? null : "exEmpty"),
@@ -1912,7 +2002,7 @@ export function createCommands(app: App, host: Host) {
     keywords: "series in situ patterns frames times 시리즈 인시츄 패턴 시간",
   }, async (a, ctx) => {
     if (a.clear) {
-      app.series = { ...newSeries(), routine: app.series.routine, carry: app.series.carry, atOne: app.series.atOne, holdUiso: app.series.holdUiso };
+      app.series = { ...newSeries(), routine: app.series.routine, carry: app.series.carry, atOne: app.series.atOne, holdUiso: app.series.holdUiso, orientation: app.series.orientation, background: app.series.background, carryAborted: app.series.carryAborted };
       app.shownPattern = null;
     }
     const s = app.series;
@@ -1957,28 +2047,29 @@ export function createCommands(app: App, host: Host) {
     return { patterns: s.patterns.map((p) => ({ name: p.name, time: p.time ?? null, points: p.x.length })), skipped: skipped.map((k) => k.name) };
   });
 
-  define<{ routine?: "quantify" | "structure"; carry?: "template" | "previous"; restart?: boolean }>(
+  define<{ routine?: "quantify" | "structure"; carry?: "template" | "previous"; restart?: boolean; carry_over_aborted?: boolean }>(
     "series_run",
     "gSeries",
-    "Refine the patterns of the series one after another and wait: every pattern on the project as it is when the series starts (its phases, instrument, limits and fit range; the project's own pattern is not used), with the routine quantify or structure. carry template starts every pattern from that project; previous starts from the scales, cells, occupancies and Uiso of the last pattern in which no value was refused by a limit. A pattern that cannot be refined is recorded as failed and the series goes on. A stopped series goes on where it ended, with the project it began with, unless restart is set or the routine or carry is another one. The project is not changed.",
+    "Refine the patterns of the series one after another and wait: every pattern on the project as it is when the series starts (its phases, instrument, limits and fit range; the project's own pattern is not used), with the routine quantify or structure. carry template starts every pattern from that project; previous starts from the scales, cells, occupancies and Uiso of the last pattern in which no value was refused by a limit. A pattern that cannot be refined is recorded as failed and the series goes on. With the structure routine the series takes the switches of the single fit (set_refine_orientation, set_refine_background, set_full_cage_at_one, set_hold_guest_uiso) as they are when it starts. carry_over_aborted lets carry previous also start from a pattern in which a stage stopped without an accepted step, which changed no value (off at first). A stopped series goes on where it ended, with the project it began with, unless restart is set or the routine, carry, a switch or carry_over_aborted is another one. The project is not changed.",
     {
-      args: obj({ routine: str("Routine; quantify at first", { enum: ["quantify", "structure"] }), carry: str("Where a pattern starts from; template at first", { enum: ["template", "previous"] }), restart: bool("Start with the first pattern again") }),
+      args: obj({ routine: str("Routine; quantify at first", { enum: ["quantify", "structure"] }), carry: str("Where a pattern starts from; template at first", { enum: ["template", "previous"] }), restart: bool("Start with the first pattern again"), carry_over_aborted: bool("With carry previous: also start from a pattern in which a stage stopped without an accepted step; as in the last run when left out") }),
       available: (a) => wideOnly() ?? hasPhase(a) ?? jobFree(a) ?? (a.series.patterns.length ? null : "whyNoSeries"),
       keywords: "series run resume in situ 시리즈 실행 이어서",
     },
     async (a) => {
       const s = app.series;
       const [routine, carry] = [a.routine ?? s.routine, a.carry ?? s.carry];
-      const atOne = routine === "structure" && app.fullCageAtOne;
-      const holdUiso = routine === "structure" && app.holdGuestUiso;
-      if (a.restart || !s.state || !s.template || routine !== s.routine || carry !== s.carry || atOne !== s.atOne || holdUiso !== s.holdUiso || s.rows.every(Boolean)) {
+      // The switches of the single fit, read once: a series runs the routine a single fit would.
+      const options = routineOptions(app, routine);
+      const [orientation, background, atOne, holdUiso] = [!!options.refine_orientation, !!options.refine_background, !!options.full_cage_at_one, !!options.hold_guest_uiso];
+      const carryAborted = a.carry_over_aborted ?? s.carryAborted;
+      if (a.restart || !s.state || !s.template || routine !== s.routine || carry !== s.carry || atOne !== s.atOne || holdUiso !== s.holdUiso || orientation !== s.orientation || background !== s.background || carryAborted !== s.carryAborted || s.rows.every(Boolean)) {
         forget();
         s.template = bare(project());
       }
-      Object.assign(s, { routine, carry, atOne, holdUiso, error: null, stage: null, frame: null });
+      Object.assign(s, { routine, carry, atOne, holdUiso, orientation, background, carryAborted, error: null, stage: null, frame: null });
       const total = s.patterns.length;
-      const options = { ...(atOne && { full_cage_at_one: true }), ...(holdUiso && { hold_guest_uiso: true }) };
-      const job = engine().series(s.template!, s.patterns, { routine, carry, ...((atOne || holdUiso) && { options }) }, s.state, (e) => {
+      const job = engine().series(s.template!, s.patterns, { routine, carry, ...(Object.keys(options).length > 0 && { options }), ...(carryAborted && { carry_over_aborted: true }) }, s.state, (e) => {
         if (app.series !== s) return;
         if (e.kind === "fit") {
           s.frame = e.frame;
@@ -2099,7 +2190,8 @@ export function createCommands(app: App, host: Host) {
       const ph = project().phases[at];
       app.selected = `phase:${at}`;
       app.say("info", t("logBuilt", { phase: ph.name, n: ph.atoms.length }));
-      return { phase: at, name: ph.name, atoms: ph.atoms.length, cell: ph.cell, guests: guestRows(project(), ph) };
+      const contacts = warnContact(ph.name, (a.guests ?? []).map((g) => ({ guest: g.molecule, cage: g.cage })));
+      return { phase: at, name: ph.name, atoms: ph.atoms.length, cell: ph.cell, guests: guestRows(project(), ph), ...(contacts.length && { warnings: contacts }) };
     },
   );
 
@@ -2231,7 +2323,11 @@ export function createCommands(app: App, host: Host) {
     return {};
   });
 
-  define("undo", "gProject", "Take back the last change of the project.", { available: (a) => (a.store.canUndo ? null : "whyNoUndo"), keywords: "undo 되돌리기" }, () => ({ undone: app.store.undo() }));
+  define("undo", "gProject", "Take back the last change of the project.", { available: (a) => (a.store.canUndo ? null : "whyNoUndo"), keywords: "undo 되돌리기" }, () => {
+    const undone = app.store.undo();
+    if (undone === POSE_STEP) app.poseApplied = null;
+    return { undone };
+  });
   define("redo", "gProject", "Bring back the change undone last.", { available: (a) => (a.store.canRedo ? null : "whyNoUndo"), keywords: "redo 다시" }, () => ({ redone: app.store.redo() }));
 
   const VALUES: Record<string, (string | boolean)[]> = { theme: ["system", "dark", "light"], lang: ["en", "ko"], motion: ["auto", "on", "off"], ticks: [true, false], scene: [true, false], lens: [true, false], toured: [true, false] };
@@ -2295,7 +2391,7 @@ export function createCommands(app: App, host: Host) {
     app.mdRun = null;
     app.shelf.clear();
     app.cifs = [];
-    app.md = app.mdSim = app.calculated = app.uiso = app.average = app.boxPattern = app.baseline = null;
+    app.md = app.mdSim = app.calculated = app.uiso = app.average = app.boxPattern = app.baseline = app.poseApplied = app.uisoApplied = null;
     app.mdError = null;
     app.images = [];
     app.trajectories = [];

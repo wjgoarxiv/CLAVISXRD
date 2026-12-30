@@ -199,6 +199,8 @@ export interface SeriesOptions {
   /** Settings of the routine. */
   options?: Record<string, unknown>;
   keep_projects?: boolean;
+  /** `carry: previous` also starts from a pattern in which a stage stopped without an accepted step. */
+  carry_over_aborted?: boolean;
 }
 export interface SeriesRow {
   index: number;
@@ -298,6 +300,16 @@ export interface HostAverage {
   warnings: string[];
 }
 
+/** The reflections of one phase and its Bragg agreement factors. */
+export interface BraggTable {
+  phase: string;
+  /** Σ|Fobs − Fcalc| / ΣFobs, percent; null when no reflection counts. */
+  rf: number | null;
+  /** Σ|F²obs − F²calc| / ΣF²obs, percent. */
+  rf2: number | null;
+  counted: number;
+  reflections: { hkl: [number, number, number]; multiplicity: number; d: number; position: number; f2_obs: number; f2_calc: number }[];
+}
 /** A rigid molecule: elements and Cartesian coordinates (Å) about its centre of mass. */
 export interface Molecule {
   name: string;
@@ -453,6 +465,12 @@ export interface Engine {
   toPseudo(json: string, which: "guests" | "water" | "both"): Project;
   exportCif(json: string, phase: number): string;
   exportCsv(json: string): string;
+  /** Every phase's reflections with observed and calculated |F|² and its Bragg R factors (percent). Null from an engine built before this. */
+  reflectionTable(json: string): BraggTable[] | null;
+  /** The reflections of every phase as CSV. */
+  exportReflections(json: string): string;
+  /** The refinement as a powder CIF: pattern, agreement factors, and per phase structure, weight fraction, Bragg R and reflections. */
+  exportPowderCif(json: string): string;
   /** The instrument as a GSAS-II `.instprm` file. */
   exportInstprm(json: string): string;
   exportBundle(json: string): Uint8Array;
@@ -469,6 +487,8 @@ export interface Engine {
   guestHypothesis(json: string, phase: string, name: string, molecules: Molecule[]): Project;
   guestPose(json: string, phase: string, guest: string, cage: string): Pose;
   applyPose(json: string, phase: string, guest: string, cage: string, pose: Pose): Project;
+  /** The warning for a guest with a heavy atom within 2 Å of a host oxygen, or null. An engine built before this check gives null. */
+  guestContact(json: string, phase: string, guest: string, cage: string): string | null;
   searchPose(projectJson: string, targets: SearchTarget[], options: Partial<SearchOptions>, on: (e: SearchEvent) => void): Job<SearchResult>;
   fit(projectJson: string, recipe: Recipe, on: (e: FitEvent) => void): Job<FitResult>;
   /** Refine `patterns` one after another on the project `templateJson`; with `state` it goes on where a stopped series ended. Shares its worker with `fit`: one of them at a time. */

@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 
-use crate::refine::cages::{check_groups, guests, host, hydrate_constraints, is_h};
+use crate::refine::cages::{check_groups, guests, host, hydrate_constraints, is_h, is_o};
 use crate::refine::lsq::Observed;
 use crate::refine::model::{Constraint, Phase, Project};
 use crate::refine::params::ParamId;
@@ -89,7 +89,7 @@ fn swap_guests(project: &Project, p: usize, change: &mut Vec<(usize, &'static st
 fn swap_water(project: &Project, p: usize, change: &mut Vec<(usize, &'static str)>, gone: &mut Vec<usize>) -> Result<(), String> {
     let ph = &project.phases[p];
     let (o, h) = host(project, p)?;
-    let o: Vec<usize> = o.into_iter().filter(|&i| ph.atoms[i].element == "O").collect();
+    let o: Vec<usize> = o.into_iter().filter(|&i| is_o(&ph.atoms[i].element)).collect();
     if o.is_empty() {
         return Ok(());
     }

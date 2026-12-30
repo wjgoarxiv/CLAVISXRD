@@ -3,7 +3,7 @@
 
 export type Schema = { description?: string } & (
   | { type: "string"; enum?: string[]; minLength?: number; maxLength?: number; pattern?: string }
-  | { type: "number" | "integer"; minimum?: number; maximum?: number }
+  | { type: "number" | "integer"; minimum?: number; maximum?: number; exclusiveMinimum?: number; exclusiveMaximum?: number }
   | { type: "boolean" }
   | { type: "array"; items: Schema; minItems?: number; maxItems?: number }
   | ObjectSchema
@@ -45,6 +45,8 @@ export function validate(schema: Schema, value: unknown, path = ""): ArgError[] 
       if (schema.type === "integer" && !Number.isInteger(value)) return bad("must be a whole number");
       if (schema.minimum !== undefined && value < schema.minimum) return bad(`must be at least ${schema.minimum}`);
       if (schema.maximum !== undefined && value > schema.maximum) return bad(`must be at most ${schema.maximum}`);
+      if (schema.exclusiveMinimum !== undefined && value <= schema.exclusiveMinimum) return bad(`must be above ${schema.exclusiveMinimum}`);
+      if (schema.exclusiveMaximum !== undefined && value >= schema.exclusiveMaximum) return bad(`must be below ${schema.exclusiveMaximum}`);
       return [];
     }
     case "boolean":

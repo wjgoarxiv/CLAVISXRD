@@ -57,12 +57,28 @@ pub fn guest_from_pdb(name: &str, text: &str) -> Result<JsValue, JsError> {
 }
 
 /// Project JSON with `molecule` in every `cage` of `phase` at occupancy `theta`, as one rigid body at
-/// the cage centre or at `pose`. With `replace`, atoms on the cage centre go first.
+/// the cage centre or at `pose`. With `replace`, atoms on the cage centre go first. A molecule that
+/// touches the host is placed all the same: `guest_contact` gives the warning for it.
 #[wasm_bindgen]
 pub fn place_guest(project_json: &str, phase: &str, cage: &str, molecule_js: JsValue, theta: f64, pose_js: JsValue, replace: bool) -> Result<String, JsError> {
     let m = molecule(read("molecule", molecule_js)?).map_err(fail)?;
     let p = pose(pose_js)?;
     edited(project_json, |project| guests::place_guest(project, phase, cage, &m, theta, &p, replace).map(drop))
+}
+
+/// The warning for `guest` in `cage` when a heavy atom of it is within 2 Å of a host oxygen, or null.
+#[wasm_bindgen]
+pub fn guest_contact(project_json: &str, phase: &str, guest: &str, cage: &str) -> Result<JsValue, JsError> {
+    let project = Project::from_json(project_json).map_err(fail)?;
+    to_js(&guests::guest_contact(&project, phase, guest, cage).map_err(fail)?)
+}
+
+/// How near `guest` in `cage` comes to the host water: `{heavy: [label, Å] | null, contact: {atom,
+/// distance, limit} | null}`.
+#[wasm_bindgen]
+pub fn guest_clearance(project_json: &str, phase: &str, guest: &str, cage: &str) -> Result<JsValue, JsError> {
+    let project = Project::from_json(project_json).map_err(fail)?;
+    to_js(&guests::guest_clearance(&project, phase, guest, cage).map_err(fail)?)
 }
 
 /// Project JSON without the guest `guest` of `cage`.
@@ -86,7 +102,8 @@ pub fn guest_pose(project_json: &str, phase: &str, guest: &str, cage: &str) -> R
     to_js(&guests::pose_of(&project, phase, guest, cage).map_err(fail)?)
 }
 
-/// Project JSON with a guest moved to `pose`.
+/// Project JSON with a guest moved to `pose`. A pose that touches the host is applied all the same:
+/// `guest_contact` gives the warning for it.
 #[wasm_bindgen]
 pub fn apply_pose(project_json: &str, phase: &str, guest: &str, cage: &str, pose_js: JsValue) -> Result<String, JsError> {
     let p = pose(pose_js)?;

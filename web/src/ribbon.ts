@@ -43,7 +43,7 @@ export const RIBBON: Record<Ribbon, Group[]> = {
   ],
   export: [
     { label: "rbProject", items: [{ id: "export_project", label: "rbSaveProject", icon: "save" }, { id: "export_bundle", label: "rbSaveBundle", icon: "package" }, { menu: "export_cif", label: "rbCif", icon: "file-text" }, { id: "export_instprm", label: "rbSaveInstprm", icon: "file-cog" }] },
-    { label: "rbResults", items: [{ id: "export_csv", label: "rbSaveCurves", icon: "table" }, { id: "series_csv", label: "rbSaveSeries", icon: "sheet" }, { id: "export_covariance", label: "rbSaveCorrelation", icon: "grid-3x3" }] },
+    { label: "rbResults", items: [{ menu: "export_results", label: "rbSaveResults", icon: "sigma" }, { id: "export_csv", label: "rbSaveCurves", icon: "table" }, { id: "export_reflections", label: "rbSaveReflections", icon: "table" }, { id: "export_powder_cif", label: "rbSavePowderCif", icon: "file-text" }, { id: "series_csv", label: "rbSaveSeries", icon: "sheet" }, { id: "export_covariance", label: "rbSaveCorrelation", icon: "grid-3x3" }] },
     { label: "rbFigure", items: [{ menu: "export_figure", label: "rbFigureMenu", icon: "image-down" }] },
   ],
   view: [

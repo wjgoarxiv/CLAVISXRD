@@ -224,7 +224,7 @@ The measured patterns of these cases stay outside the repository (the one measur
 
 ## Refinement routines and checks
 
-Besides the staged recipe there are three routines that check every step they take. They follow the lab's own GSAS-II driver script and were written anew for the engine (`src/refine/routines.rs`).
+Besides the staged recipe there are three routines that check every step they take. They follow the lab's own GSAS-II driver script and were written anew for the engine (`src/refine/routines.rs`). In the page a fit runs `structure` unless another recipe is chosen, so the default goes through the whole sequence by itself and ends with a verdict; the staged recipe, the flagged parameters and the other routines are for setting the steps by hand. Where the guest sits (pose search, MD) stays the user's choice. Results on the lab's measured patterns are in [docs/validation.md](docs/validation.md).
 
 | routine | what it does | what it reports |
 |---|---|---|

@@ -11,7 +11,7 @@
 use serde::Serialize;
 
 use crate::refine::background::{update, Diagnostics, Pattern, UpdateOpts, OVER_SUBTRACTION};
-use crate::refine::cages::guests;
+use crate::refine::cages::{guests, is_h};
 use crate::refine::constraints::ConstraintMap;
 use crate::refine::gates::{convergence_class, theta_limit, uiso_floor, validate, Check, HostReference, Reject, State, Tracker};
 use crate::refine::lebail::LeBail;
@@ -120,6 +120,8 @@ pub struct Engine<'a, 'b> {
     pub(super) held_uiso: Vec<(usize, usize)>,
     /// What the engine did on its own account (a cage fixed at 1, a Uiso held), for the result.
     pub notes: Vec<String>,
+    /// Guest Uiso a refused fit put above their limit: phase, atom and the largest value asked, Å².
+    pub(super) over_limit: Vec<(usize, usize, f64)>,
     progress: &'a mut (dyn FnMut(&Progress) -> bool + 'b),
 }
 
@@ -153,6 +155,7 @@ impl<'a, 'b> Engine<'a, 'b> {
             hold_guest_uiso: false,
             held_uiso: Vec::new(),
             notes: Vec::new(),
+            over_limit: Vec::new(),
             progress,
         }
     }
@@ -238,6 +241,23 @@ impl<'a, 'b> Engine<'a, 'b> {
         }
         self.project.cages[n].full = true;
         self.notes.push(format!("θ of {} in {} fixed at 1: the fit asked for {asked:.3} ± {sigma:.3}", g.cage, g.phase));
+    }
+
+    /// Remember the guest Uiso that the fit just refused moved above their limit; `before` is the
+    /// project that fit started from.
+    fn note_over_limit(&mut self, before: &Project) {
+        let Some(max) = self.project.limits.guest_uiso.max else { return };
+        for (p, ph) in self.project.phases.iter().enumerate() {
+            for i in guests(&self.project, p).unwrap_or_default() {
+                let a = &ph.atoms[i];
+                let was = before.phases.get(p).and_then(|b| b.atoms.get(i)).and_then(|b| b.uiso);
+                let Some(u) = a.uiso.filter(|u| a.adp == "I" && !is_h(&a.element) && *u > max && was != Some(*u)) else { continue };
+                match self.over_limit.iter_mut().find(|(q, j, _)| (*q, *j) == (p, i)) {
+                    Some(seen) => seen.2 = seen.2.max(u),
+                    None => self.over_limit.push((p, i, u)),
+                }
+            }
+        }
     }
 
     /// Tell the caller something happened; a false answer stops the run at the next boundary.
@@ -328,6 +348,9 @@ impl<'a, 'b> Engine<'a, 'b> {
                     match validate(&self.project, &fit, &check) {
                         Ok(()) => Ok(fit),
                         Err(r) => {
+                            if r.code == "guest_uiso_max" {
+                                self.note_over_limit(&before.0);
+                            }
                             let relief = match r.code.as_str() {
                                 "cage_theta" | "occupancy" if self.full_cage_at_one => Relief { cages: self.cages_near_full(&fit), ..Relief::default() },
                                 "uiso_negative" if self.hold_guest_uiso => Relief { uiso: self.uiso_near_zero(&fit), ..Relief::default() },

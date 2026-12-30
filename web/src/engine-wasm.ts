@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The engine of the page: the WASM build, with MD patterns, trajectories and fits in workers.
 import init, * as wasm from "../pkg/clavisxrd.js";
-import { Cancelled, type Engine, type FitEvent, type FitResult, type Job, type MdInfo, type MolFile, type MolStructure, type Molecule, type OptimizeEvent, type OptimizeResult, type Pose, type Progress, type SearchResult, type SeriesEvent, type SeriesResult, type SimResult, type SiteReport, type StructureInfo } from "./engine";
+import { Cancelled, type BraggTable, type Engine, type FitEvent, type FitResult, type Job, type MdInfo, type MolFile, type MolStructure, type Molecule, type OptimizeEvent, type OptimizeResult, type Pose, type Progress, type SearchResult, type SeriesEvent, type SeriesResult, type SimResult, type SiteReport, type StructureInfo } from "./engine";
 import type { FitMessage, FitReply } from "./fit-worker";
 import type { SearchMessage, SearchReply } from "./search-worker";
 import type { MdJob, MdReply } from "./md-worker";
@@ -103,6 +103,9 @@ export async function loadEngine(): Promise<Engine> {
     toPseudo: (json, which) => JSON.parse(wasm.to_pseudo(json, which)) as Project,
     exportCif: wasm.export_cif,
     exportCsv: wasm.export_csv,
+    reflectionTable: (json) => ((wasm as { reflection_table?: (json: string) => unknown }).reflection_table?.(json) as BraggTable[] | undefined) ?? null,
+    exportReflections: (json) => wasm.export_reflections(json),
+    exportPowderCif: (json) => wasm.export_powder_cif(json),
     exportInstprm: wasm.export_instprm,
     exportBundle: wasm.export_bundle,
     loadMd: (text) => md.call<MdInfo>({ kind: "load", text } satisfies MdJob).done,
@@ -114,6 +117,7 @@ export async function loadEngine(): Promise<Engine> {
     guestHypothesis: (json, phase, name, molecules) => JSON.parse(wasm.guest_hypothesis(json, phase, name, molecules)) as Project,
     guestPose: (json, phase, guest, cage) => wasm.guest_pose(json, phase, guest, cage) as Pose,
     applyPose: (json, phase, guest, cage, pose) => JSON.parse(wasm.apply_pose(json, phase, guest, cage, pose)) as Project,
+    guestContact: (json, phase, guest, cage) => ((wasm as { guest_contact?: (...a: string[]) => unknown }).guest_contact?.(json, phase, guest, cage) as string | null | undefined) ?? null,
     searchPose: (project, targets, options, on) =>
       searches.call<SearchResult>({ kind: "search", project, targets, options } satisfies Omit<Extract<SearchMessage, { kind: "search" }>, "id">, (r) => "event" in r && "type" in r.event && on(r.event)),
     fit: (project, recipe, on: (e: FitEvent) => void) =>

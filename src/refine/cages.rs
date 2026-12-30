@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::refine::lsq::Fit;
 use crate::refine::model::{CageGroup, Constraint, Phase, Project};
 use crate::refine::params::ParamId;
+use crate::scatter::Species;
 
 /// Uiso of a guest hydrogen relative to its heavy atom, and of a water hydrogen relative to O.
 pub const H_GUEST_U: f64 = 1.5;
@@ -101,8 +102,31 @@ pub fn check_shared(project: &Project) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomic number of the element name of an atom, whatever its spelling: `O`, `O2-`, `O-2`, `D`,
+/// `2H`, `H1+`. A name the scattering tables do not know is read by its leading letters, as the
+/// label of a site is (`OW`, `HW1`). None for a pseudo atom and for a name that is no element.
+pub fn atomic_number(element: &str) -> Option<u8> {
+    match element {
+        "O" => return Some(8),
+        "H" | "D" => return Some(1),
+        _ => {}
+    }
+    let z = |name: &str| Species::resolve(name).ok().map(|(s, _)| s.atomic_number());
+    if let Some(known) = z(element) {
+        return known;
+    }
+    let letters: String = element.trim().chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    (1..=letters.len().min(2)).rev().find_map(|n| z(&letters[..n])).flatten()
+}
+
+/// Hydrogen of any spelling, charge or isotope: `H`, `D`, `T`, `2H`, `H1+`.
 pub(crate) fn is_h(element: &str) -> bool {
-    element == "H" || element == "D"
+    atomic_number(element) == Some(1)
+}
+
+/// Oxygen of any spelling or charge: `O`, `O2-`, `O-2`, `OW`.
+pub(crate) fn is_o(element: &str) -> bool {
+    atomic_number(element) == Some(8)
 }
 
 /// Atom indices of phase `p` that belong to a cage group.
@@ -145,14 +169,14 @@ pub fn guest_uiso(project: &Project, p: usize) -> Result<Vec<usize>, String> {
 }
 
 /// Oxygen (or water pseudo atoms `Wa`) and hydrogen atoms of phase `p` outside the cage groups: the
-/// water framework.
+/// water framework. The element decides, not how it is written: `O2-` is an oxygen and `2H` a hydrogen.
 pub fn host(project: &Project, p: usize) -> Result<(Vec<usize>, Vec<usize>), String> {
     let guests = guests(project, p)?;
     let pick = |want: &dyn Fn(&str) -> bool| -> Vec<usize> {
         let atoms = &project.phases[p].atoms;
         (0..atoms.len()).filter(|i| want(&atoms[*i].element) && !guests.contains(i)).collect()
     };
-    Ok((pick(&|e| e == "O" || e == "Wa"), pick(&is_h)))
+    Ok((pick(&|e| e == "Wa" || is_o(e)), pick(&is_h)))
 }
 
 /// The cages of phase `p` that several groups share: the cage name and, per group, its index in
@@ -378,6 +402,10 @@ pub fn occupancy(project: &Project, fit: Option<&Fit>) -> Result<Occupancy, Stri
         }
         let (o, _) = host(project, p)?;
         let waters: f64 = o.iter().map(|&i| atoms[i].mult as f64 * atoms[i].occ).sum();
+        if waters <= 0.0 || waters.is_nan() {
+            out.warnings.push(format!("phase {}: no host water found (no oxygen or Wa atom outside its cage groups), so no hydration number", ph.name));
+            continue;
+        }
         let mut d: Vec<(usize, f64)> = d_guests.iter().map(|&(k, v)| (k, -waters / (guests * guests) * v)).collect();
         for &i in &o {
             d.extend(gradient(p, i, atoms[i].mult as f64 / guests).unwrap_or_default());

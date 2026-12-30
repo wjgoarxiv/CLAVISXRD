@@ -122,7 +122,12 @@ export function mdView(c: Ctx): VNode {
           [t("mdSite"), t("mdCage"), t("mdElement"), t("stUiso"), t("stB"), t("mdSamples"), t("mdSpread")],
           app.uiso.table.rows.map((x) => row(x.site, x.cage, x.element, num(fmt(x.uiso, 4)), num(fmt(bOf(x.uiso), 4)), num(x.n), num(x.replicates.map((v) => (v === null ? t("inNone") : fmt(v, 3))).join(" · ")))),
         ),
-        h("div", { class: "xrd-row" }, btn(c, "apply_md_uiso", {}, t("mdFix"), "ui-btn--primary")),
+        h(
+          "form",
+          { class: "xrd-form xrd-form--row", key: "apply_md_uiso", cmd: { id: "apply_md_uiso", args: (f: Record<string, string>) => ({ mode: f.mode }) } },
+          field(t("mdUisoMode"), h("select", { class: "ui-select", name: "mode" }, (["hold", "limit", "start"] as const).map((m) => h("option", { value: m }, t(m === "hold" ? "mdUisoHold" : m === "limit" ? "mdUisoLimit" : "mdUisoStart"))))),
+          h("button", { class: "ui-btn ui-btn--sm ui-btn--primary", type: "submit" }, t("mdApply")),
+        ),
         [...app.uiso.table.warnings, ...app.uiso.table.notes, ...app.uiso.cuts].map((w) => h("p", { class: "ui-meta" }, w)),
       ),
     app.average && averageBlock(c, app.average),

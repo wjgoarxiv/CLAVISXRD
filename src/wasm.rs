@@ -766,6 +766,27 @@ pub fn export_cif(project_json: &str, phase: usize) -> Result<String, JsError> {
     export::cif(&read_project(project_json)?, phase).map_err(|e| JsError::new(&e))
 }
 
+/// The reflections of every phase of a project JSON with points: `[{phase, rf, rf2, counted,
+/// reflections: [{hkl, multiplicity, d, position, f2_obs, f2_calc}]}]`, the R factors in percent.
+#[wasm_bindgen]
+pub fn reflection_table(project_json: &str) -> Result<JsValue, JsError> {
+    let table = export::reflections(&read_project(project_json)?).map_err(|e| JsError::new(&e))?;
+    serde_wasm_bindgen::to_value(&table).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// The reflections of every phase of a project JSON with points, as CSV.
+#[wasm_bindgen]
+pub fn export_reflections(project_json: &str) -> Result<String, JsError> {
+    export::reflections_csv(&read_project(project_json)?).map_err(|e| JsError::new(&e))
+}
+
+/// The refinement of a project JSON with points as a powder CIF: pattern, agreement factors, and
+/// per phase the structure, weight fraction, Bragg R factors and reflections.
+#[wasm_bindgen]
+pub fn export_powder_cif(project_json: &str) -> Result<String, JsError> {
+    export::powder_cif(&read_project(project_json)?).map_err(|e| JsError::new(&e))
+}
+
 /// Observed and calculated pattern of a project JSON with points, as CSV.
 #[wasm_bindgen]
 pub fn export_csv(project_json: &str) -> Result<String, JsError> {
