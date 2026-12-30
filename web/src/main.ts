@@ -155,7 +155,8 @@ reg.confirm = (command, args, source) => {
 reg.onCall = ({ id, args, source, result }) => {
   if (source === "agent") app.say(result.ok ? "info" : "warn", `agent: ${id} ${JSON.stringify(args).slice(0, 200)} → ${result.ok ? "ok" : result.error.message}`);
   if (source === "agent" || result.ok || result.error.code === "declined") {
-    if (result.ok && source !== "agent" && id !== "show_view") showError(null);
+    // Looking around, as finding or choosing a guest in a list, leaves a refusal on the page standing.
+    if (result.ok && source !== "agent" && !["show_view", "guest_filter", "guest_pick"].includes(id)) showError(null);
     return;
   }
   app.say("error", result.error.message);

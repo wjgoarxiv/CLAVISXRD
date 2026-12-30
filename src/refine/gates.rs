@@ -7,7 +7,7 @@
 //! physical; a stage counts as settled only after two consecutive calls that changed nothing.
 
 use crate::cell::Cell;
-use crate::refine::cages::{guest_name, guests, host, is_h};
+use crate::refine::cages::{atomic_number, guest_name, guests, host, is_h};
 use crate::refine::forward::SCALE_FLOOR;
 use crate::refine::lsq::Fit;
 use crate::refine::model::{CageGroup, Limit, Limits, Project};
@@ -29,7 +29,7 @@ pub fn contact_limits(elements: &[&str], xyz: &[[f64; 3]]) -> Vec<f64> {
         .map(|i| {
             let partner = (0..elements.len().min(xyz.len())).filter(|&j| j != i && i < xyz.len()).min_by(|&a, &b| apart(i, a).total_cmp(&apart(i, b)));
             match partner {
-                Some(j) if is_h(elements[i]) && matches!(elements[j], "O" | "N") && apart(i, j) < POLAR_BOND => CONTACT_H,
+                Some(j) if is_h(elements[i]) && matches!(atomic_number(elements[j]), Some(7 | 8)) && apart(i, j) < POLAR_BOND => CONTACT_H,
                 _ => CONTACT_HEAVY,
             }
         })

@@ -2,7 +2,9 @@
 // Everything the page shows that is not in the project: overlays, files, jobs, results and the view.
 import { Link, type AgentCli } from "./link";
 import type { Engine, FitEvent, FitResult, HostAverage, ImageInfo, Integrated, Job, MdInfo, MdPose, Molecule, Progress, SearchEvent, SearchOptions, SearchResult, SearchTarget, SeriesPattern, SeriesResult, SeriesRow, SimResult, SiteReport, StructureInfo, Tick, UisoTable } from "./engine";
+import { guestEntries, type GuestEntry } from "./guests";
 import type { MolEditor } from "./molecule";
+import type { FitRun, PoseApplied } from "./results";
 import { ProjectStore } from "./project";
 import type { Settings } from "./settings";
 import type { TrajIndex } from "./traj-worker";
@@ -79,7 +81,8 @@ export interface Calculated {
   revision: number;
 }
 /** The staged recipe, one stage of the flagged parameters, or a checked routine. */
-export const RECIPES = ["hydrate_default", "flagged", "identify", "quantify", "structure", "irf"] as const;
+/** The automatic routine first: it is what a fit runs unless another is chosen. */
+export const RECIPES = ["structure", "quantify", "identify", "hydrate_default", "flagged", "irf"] as const;
 export type RecipeKind = (typeof RECIPES)[number];
 export const ROUTINES: readonly RecipeKind[] = ["identify", "quantify", "structure", "irf"];
 export const RECIPE_NAME = { hydrate_default: "recipeHydrate", flagged: "recipeFlagged", identify: "recipeIdentify", quantify: "recipeQuantify", structure: "recipeStructure", irf: "recipeIrf" } as const;
@@ -111,6 +114,10 @@ export interface SeriesRun {
   atOne: boolean;
   /** Whether it began with "Hold a guest Uiso the fit puts below zero"; a change starts it anew. */
   holdUiso: boolean;
+  /** Whether it began with "Refine guest orientation", with "Refine background", and with carrying over stopped stages; a change starts it anew. */
+  orientation: boolean;
+  background: boolean;
+  carryAborted: boolean;
   /** One per pattern; null while it waits. */
   rows: (SeriesRow | null)[];
   /** The fits of finished patterns, for the plot; the oldest go first. */
@@ -129,7 +136,7 @@ export interface SeriesRun {
   shown: number | null;
   quantity: string;
 }
-export const newSeries = (): SeriesRun => ({ patterns: [], routine: "quantify", carry: "template", atOne: false, holdUiso: false, rows: [], results: new Map(), running: null, template: null, state: null, frame: null, stage: null, error: null, skipped: [], shown: null, quantity: "rwp" });
+export const newSeries = (): SeriesRun => ({ patterns: [], routine: "quantify", carry: "template", atOne: false, holdUiso: false, orientation: false, background: false, carryAborted: false, rows: [], results: new Map(), running: null, template: null, state: null, frame: null, stage: null, error: null, skipped: [], shown: null, quantity: "rwp" });
 export interface LogLine {
   time: string;
   level: "info" | "warn" | "error";
@@ -149,13 +156,16 @@ export class App {
   images: ImageState[] = [];
   trajectories: TrajState[] = [];
   calculated: Calculated | null = null;
-  fit: { running: Job<FitResult> | null; events: FitEvent[]; result: FitResult | null; error: string | null } = { running: null, events: [], result: null, error: null };
+  /** `run` is what the fit of `result` was started with, for the results file. */
+  fit: { running: Job<FitResult> | null; events: FitEvent[]; result: FitResult | null; error: string | null; run?: FitRun | null } = { running: null, events: [], result: null, error: null };
   /** The fit before guests or water became pseudo atoms, to compare with. */
   baseline: { rwp: number; cages: { phase: string; cage: string; theta: number; sigma: number | null }[] } | null = null;
   /** The pose search of one guest: the run, its last progress and what it found. */
   search: PoseSearch = { running: null, target: null, options: null, step: null, result: null, error: null };
   /** Typical poses of the guests from the trajectories. */
   mdPoses: { phase: string; poses: MdPose[] } | null = null;
+  /** The pose of a search that apply_pose put into the model last; none after another project, a renumbered model or its undo. */
+  poseApplied: PoseApplied | null = null;
   series: SeriesRun = newSeries();
   /** A pattern of the series in place of the project's own in the plot. */
   shownPattern: { name: string; two_theta: number[]; intensity: number[]; sigma?: number[] } | null = null;
@@ -183,9 +193,23 @@ export class App {
   private library: Molecule[] | null = null;
   mdRun: Running | null = null;
   uiso: { table: UisoTable; cuts: string[]; runs: unknown[] } | null = null;
+  /** The atoms whose Uiso apply_md_uiso set and held, for the source column of the results file. */
+  uisoApplied: { phase: string; sites: string[] } | null = null;
   average: HostAverage | null = null;
   boxPattern: { name: string; sim: SimResult; frames: number } | null = null;
-  recipe: RecipeKind = "hydrate_default";
+  /** The recipe the user chose; null until then. */
+  recipeChoice: RecipeKind | null = null;
+  /**
+   * The recipe a fit runs: the one chosen, and until one is chosen the automatic routine `structure`, which goes from
+   * background and profile over the phase fractions to occupancies and checks every step. A time-of-flight pattern
+   * starts with the staged recipe, because the checked routines are for constant wavelength.
+   */
+  get recipe(): RecipeKind {
+    return this.recipeChoice ?? (this.store.project.histogram.instrument.tof ? "hydrate_default" : "structure");
+  }
+  set recipe(kind: RecipeKind) {
+    this.recipeChoice = kind;
+  }
   /** The fit curves, or the background against the pattern. */
   plotMode: PlotMode = "fit";
   /** The intensity axis; the difference as obs − calc or divided by σ; the running χ² over the pattern. */
@@ -212,6 +236,11 @@ export class App {
   folded = new Set<string>();
   /** Text filter of the parameter table. */
   filter = "";
+  /** Literature records built into the page, for built-in guests whose engine entry has none; null until loaded. */
+  /** What is typed to find a guest, per list of the page (place, build, molecule). */
+  guestFilter: Record<string, string> = {};
+  /** The guest chosen in a list before its form is sent, per list or row (place, build0…, molecule). */
+  guestPick: Record<string, string> = {};
   /** Bumped to draw the plot at its full range again. */
   zoomReset = 0;
   private listeners = new Set<() => void>();
@@ -256,6 +285,12 @@ export class App {
   get molecules(): Molecule[] {
     if (!this.library && this.engine) this.library = this.engine.guestMolecules();
     return [...(this.library ?? []), ...(this.store.project.molecules ?? [])];
+  }
+
+  /** The same molecules as the page lists them: each with its formula. */
+  get guests(): GuestEntry[] {
+    void this.molecules;
+    return guestEntries(this.library ?? [], this.store.project.molecules ?? []);
   }
 
   /** Whether the calculated pattern belongs to the project as it is now. */

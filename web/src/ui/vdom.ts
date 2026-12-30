@@ -149,7 +149,8 @@ export function delegate(root: Element, run: (id: string, args: Args) => Promise
     if (type === "submit") e.preventDefault();
     else if (target instanceof HTMLFormElement) return;
     else if (isField) {
-      const live = target instanceof HTMLInputElement && target.type === "range";
+      // A slider runs its command as it moves, and so does a field marked data-live as it is typed in.
+      const live = target instanceof HTMLInputElement && (target.type === "range" || target.hasAttribute("data-live"));
       if (type !== (live ? "input" : "change")) return;
     } else if (type !== "click") return;
     const args = typeof cmd.args === "function" ? (cmd.args as (v: unknown) => Args)(valueOf(target)) : (cmd.args ?? {});

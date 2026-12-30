@@ -44,10 +44,19 @@ fn edited(project_json: &str, edit: impl FnOnce(&mut Project) -> Result<(), Stri
     export::to_json(&project).map_err(fail)
 }
 
-/// The built-in guest molecules: `{name, title, elements, xyz}` with Cartesian Å about the centre of mass.
+/// The built-in guest molecules: `{name, title, elements, xyz}` with Cartesian Å about the centre of
+/// mass, and beside these `formula` and `source` (where the geometry comes from). An entry is
+/// still a molecule for the calls that take one: they read the first four keys and drop the others.
 #[wasm_bindgen]
 pub fn guest_molecules() -> Result<JsValue, JsError> {
-    to_js(&guests::library())
+    to_js(&guests::library_info())
+}
+
+/// What reading `project_json` found worth telling: a list of sentences, as that a molecule of the
+/// project stands for a built-in guest of the same name. Empty for most projects.
+#[wasm_bindgen]
+pub fn project_notes(project_json: &str) -> Result<JsValue, JsError> {
+    to_js(&Project::from_json(project_json).map_err(fail)?.warnings)
 }
 
 /// A molecule from the ATOM and HETATM records of PDB text.
@@ -57,12 +66,28 @@ pub fn guest_from_pdb(name: &str, text: &str) -> Result<JsValue, JsError> {
 }
 
 /// Project JSON with `molecule` in every `cage` of `phase` at occupancy `theta`, as one rigid body at
-/// the cage centre or at `pose`. With `replace`, atoms on the cage centre go first.
+/// the cage centre or at `pose`. With `replace`, atoms on the cage centre go first. A molecule that
+/// touches the host is placed all the same: `guest_contact` gives the warning for it.
 #[wasm_bindgen]
 pub fn place_guest(project_json: &str, phase: &str, cage: &str, molecule_js: JsValue, theta: f64, pose_js: JsValue, replace: bool) -> Result<String, JsError> {
     let m = molecule(read("molecule", molecule_js)?).map_err(fail)?;
     let p = pose(pose_js)?;
     edited(project_json, |project| guests::place_guest(project, phase, cage, &m, theta, &p, replace).map(drop))
+}
+
+/// The warning for `guest` in `cage` when a heavy atom of it is within 2 Å of a host oxygen, or null.
+#[wasm_bindgen]
+pub fn guest_contact(project_json: &str, phase: &str, guest: &str, cage: &str) -> Result<JsValue, JsError> {
+    let project = Project::from_json(project_json).map_err(fail)?;
+    to_js(&guests::guest_contact(&project, phase, guest, cage).map_err(fail)?)
+}
+
+/// How near `guest` in `cage` comes to the host water: `{heavy: [label, Å] | null, contact: {atom,
+/// distance, limit} | null}`.
+#[wasm_bindgen]
+pub fn guest_clearance(project_json: &str, phase: &str, guest: &str, cage: &str) -> Result<JsValue, JsError> {
+    let project = Project::from_json(project_json).map_err(fail)?;
+    to_js(&guests::guest_clearance(&project, phase, guest, cage).map_err(fail)?)
 }
 
 /// Project JSON without the guest `guest` of `cage`.
@@ -86,7 +111,8 @@ pub fn guest_pose(project_json: &str, phase: &str, guest: &str, cage: &str) -> R
     to_js(&guests::pose_of(&project, phase, guest, cage).map_err(fail)?)
 }
 
-/// Project JSON with a guest moved to `pose`.
+/// Project JSON with a guest moved to `pose`. A pose that touches the host is applied all the same:
+/// `guest_contact` gives the warning for it.
 #[wasm_bindgen]
 pub fn apply_pose(project_json: &str, phase: &str, guest: &str, cage: &str, pose_js: JsValue) -> Result<String, JsError> {
     let p = pose(pose_js)?;

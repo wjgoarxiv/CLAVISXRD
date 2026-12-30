@@ -89,3 +89,52 @@ pub fn pattern_rwp(ours: &[f64], gsas: &[f64]) -> f64 {
     }
     (num / den).sqrt()
 }
+
+/// An empty project with the Cu Kα1 histogram of the guest goldens (`guests/a_truth.json`: 5 to
+/// 70° 2θ, U V W X Y of a laboratory instrument, a three-term background), for a phase from the
+/// builder.
+pub fn guest_shell() -> clavisxrd::refine::model::Project {
+    let text = std::fs::read_to_string(root().join("fixtures/golden/guests/a_truth.json")).unwrap();
+    let mut p = clavisxrd::refine::model::Project::from_json(&text).unwrap();
+    (p.phases, p.cages, p.constraints) = (Vec::new(), Vec::new(), Vec::new());
+    p
+}
+
+/// A linear congruential generator (Knuth's MMIX constants) with a Box-Muller normal deviate: the
+/// counting noise of the synthetic patterns, the same on every machine.
+pub struct Lcg(pub u64);
+
+impl Lcg {
+    /// Uniform in (0, 1).
+    pub fn uniform(&mut self) -> f64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+
+    pub fn normal(&mut self) -> f64 {
+        let (u, v) = (self.uniform(), self.uniform());
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
+    }
+}
+
+/// The pattern of `truth` from `lo` to its upper limit in steps of `step` degrees with counting
+/// noise: y + √y·n, n normal from `seed`, σ = √y. Returns it with the expected R factor
+/// 100·√(N / Σ w y²) (percent), the Rwp of a perfect model.
+pub fn noisy_pattern(truth: &clavisxrd::refine::model::Project, step: f64, seed: u64) -> (clavisxrd::refine::lsq::Observed, f64) {
+    let [lo, hi] = truth.histogram.limits;
+    let x: Vec<f64> = (0..=((hi - lo) / step).round() as usize).map(|k| lo + step * k as f64).collect();
+    let calc = clavisxrd::refine::forward::Forward::new(truth, x.clone()).unwrap().calc(truth).unwrap().ycalc;
+    let mut rng = Lcg(seed);
+    let sigma: Vec<f64> = calc.iter().map(|y| y.max(1.0).sqrt()).collect();
+    let y: Vec<f64> = calc.iter().zip(&sigma).map(|(y, s)| y + s * rng.normal()).collect();
+    let expected = 100.0 * (y.len() as f64 / y.iter().zip(&sigma).map(|(y, s)| y * y / (s * s)).sum::<f64>()).sqrt();
+    (clavisxrd::refine::lsq::Observed::from_sigma(x, y, &sigma), expected)
+}
+
+/// Put the guest of `cage` in the first phase at `theta` molecules per cage, as a start value.
+pub fn set_theta(p: &mut clavisxrd::refine::model::Project, guest: &str, cage: &str, theta: f64) {
+    let g = p.cages.iter().find(|g| g.guest.as_deref() == Some(guest) && g.cage == cage).unwrap_or_else(|| panic!("no {guest} in {cage}")).clone();
+    for a in p.phases[0].atoms.iter_mut().filter(|a| g.atoms.contains(&a.label)) {
+        a.occ = theta * g.cages_per_cell / a.mult as f64;
+    }
+}

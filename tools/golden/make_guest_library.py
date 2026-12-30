@@ -12,25 +12,42 @@ from:
 - neohexane, Xe: ``fixtures/golden/guests/molecules.json`` (neohexane of the sH reference);
 - R22, N2: the molecules the lab's GSAS-II driver script 0.2.0 places in its examples 03 and 04, as recorded in
   ``fixtures/golden/lab/validation.json``; N2 is laid along z;
-- EtOH: the anti conformer built here from standard bond lengths and angles.
+- EtOH: the anti conformer built here from standard bond lengths and angles;
+- every other molecule: ``tools/golden/guest_catalogue.json``, the common hydrate guests (gases and
+  the liquid sII and sH formers). A molecule there is built from experimental gas-phase bond
+  lengths and angles (``"geometry": "analytic"``) or from its SMILES with RDKit
+  (``"geometry": "rdkit"``: ETKDGv3 with seed 7, 30 conformers, MMFF94 or, where MMFF94 has no
+  parameters, UFF, the conformer of lowest energy; ``"conformer": "gauche"`` takes the lowest one
+  whose first heavy-atom dihedral is below 90 degrees; ``"experimental"`` pins bond lengths and
+  angles to measured values).
 
-Run with ``python make_guest_library.py`` (needs numpy only).
+The list only saves building a common guest by hand. An entry is a rigid molecule: name, title,
+formula, coordinates and where the coordinates come from. Which structure and cage a guest goes
+into is the user's choice and is not written here.
+
+Run with ``python make_guest_library.py`` (needs numpy, and RDKit for the catalogue; without RDKit
+the catalogue molecules already in guests.json are kept as they are).
 """
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "fixtures/structures/guests.json"
+OUT = Path(os.environ["GUESTS_OUT"]) if os.environ.get("GUESTS_OUT") else ROOT / "fixtures/structures/guests.json"
+CATALOGUE = Path(__file__).resolve().parent / "guest_catalogue.json"
 MASS = {"C": 12.011, "F": 18.998403, "H": 1.00794, "Cl": 35.453, "N": 14.0067, "O": 15.999, "Xe": 131.293}
+# Masses the catalogue needs beside the first eight; kept apart so that "mass" of guests.json stays as it was.
+MORE_MASS = {"S": 32.065, "Ar": 39.948, "Kr": 83.798, "Si": 28.0855}
+SEED, CONFORMERS = 7, 30
 
 
 def centred(elements: list[str], xyz) -> list[list[float]]:
     xyz = np.asarray(xyz, float)
-    xyz = xyz - np.average(xyz, axis=0, weights=[MASS[e] for e in elements])
+    xyz = xyz - np.average(xyz, axis=0, weights=[(MASS | MORE_MASS)[e] for e in elements])
     return [[round(float(v), 6) for v in row] for row in xyz]
 
 
@@ -71,6 +88,125 @@ def ethanol() -> tuple[list[str], np.ndarray]:
     return ["C", "C", "O", "H", "H", "H", "H", "H", "H"], np.array([c1, c2, o, ho, *methyl, *methylene])
 
 
+def analytic(build: dict) -> tuple[list[str], np.ndarray]:
+    """A small molecule from experimental bond lengths (Å) and angles (degrees), or from coordinates
+    worked out from them (``xyz``)."""
+    el, kind = build["elements"], build["kind"]
+    r = build.get("r", 0.0)
+    if kind == "atom":
+        xyz = [[0, 0, 0]]
+    elif kind == "diatomic":
+        xyz = [[0, 0, 0], [0, 0, r]]
+    elif kind == "linear":
+        xyz = [[0, 0, z] for z in build["z"]]
+    elif kind == "bent":
+        half = np.radians(build["angle"]) / 2
+        xyz = [[0, 0, 0], [r * np.sin(half), 0, r * np.cos(half)], [-r * np.sin(half), 0, r * np.cos(half)]]
+    elif kind == "tetrahedral":
+        t = r / np.sqrt(3)
+        xyz = [[0, 0, 0], [t, t, t], [t, -t, -t], [-t, t, -t], [-t, -t, t]]
+    elif kind == "octahedral":
+        xyz = [[0, 0, 0], [r, 0, 0], [-r, 0, 0], [0, r, 0], [0, -r, 0], [0, 0, r], [0, 0, -r]]
+    elif kind == "xyz":
+        xyz = build["xyz"]
+    else:
+        raise SystemExit(f"unknown build {kind!r}")
+    return el, np.array(xyz, float)
+
+
+def from_smiles(entry: dict) -> tuple[list[str], np.ndarray, str]:
+    """The force-field conformer of lowest energy of a SMILES, and how it was made.
+
+    MMFF94 where it has parameters, else UFF. ``experimental`` pins heavy-atom bond lengths and angles
+    (SMARTS patterns) to measured gas-phase values while the rest relaxes."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem, rdMolTransforms
+    from rdkit.Chem import rdForceFieldHelpers as FF
+
+    mol = Chem.AddHs(Chem.MolFromSmiles(entry["smiles"]))
+    params = AllChem.ETKDGv3()
+    params.randomSeed = SEED
+    ids = list(AllChem.EmbedMultipleConfs(mol, CONFORMERS, params))
+    if not ids:
+        raise SystemExit(f"{entry['name']}: no conformer")
+    mmff = FF.MMFFHasAllMoleculeParams(mol)
+    props = FF.MMFFGetMoleculeProperties(mol, mmffVariant="MMFF94") if mmff else None
+
+    def field(conf):
+        return FF.MMFFGetMoleculeForceField(mol, props, confId=conf) if mmff else FF.UFFGetMoleculeForceField(mol, confId=conf)
+
+    pins = entry.get("experimental") or {}
+    energy = {}
+    for i in ids:
+        ff = field(i)
+        for smarts, r in pins.get("bonds", []):
+            for x, y in mol.GetSubstructMatches(Chem.MolFromSmarts(smarts)):
+                (ff.MMFFAddDistanceConstraint if mmff else ff.UFFAddDistanceConstraint)(x, y, False, r, r, 1.0e5)
+        for smarts, deg in pins.get("angles", []):
+            for x, y, z in mol.GetSubstructMatches(Chem.MolFromSmarts(smarts)):
+                (ff.MMFFAddAngleConstraint if mmff else ff.UFFAddAngleConstraint)(x, y, z, False, deg, deg, 1.0e4)
+        if ff.Minimize(maxIts=20000) != 0:
+            raise SystemExit(f"{entry['name']}: the force field did not converge")
+        energy[i] = field(i).CalcEnergy()
+    order = sorted(ids, key=lambda i: energy[i])
+    if entry.get("conformer") == "gauche":
+        order = [i for i in order if abs(rdMolTransforms.GetDihedralDeg(mol.GetConformer(i), 0, 1, 2, 3)) < 90]
+        if not order:
+            raise SystemExit(f"{entry['name']}: no gauche conformer among {CONFORMERS}")
+    conf = mol.GetConformer(order[0])
+    for smarts, r in pins.get("bonds", []):
+        hits = mol.GetSubstructMatches(Chem.MolFromSmarts(smarts))
+        if not hits:
+            raise SystemExit(f"{entry['name']}: {smarts} matches nothing")
+        for x, y in hits:
+            if abs(rdMolTransforms.GetBondLength(conf, x, y) - r) > 0.004:
+                raise SystemExit(f"{entry['name']}: {smarts} is {rdMolTransforms.GetBondLength(conf, x, y):.4f}, not {r}")
+    how = f"RDKit ETKDGv3 seed {SEED}, {CONFORMERS} conformers, {'MMFF94' if mmff else 'UFF (MMFF94 has no parameters)'}, lowest energy"
+    how += ", gauche" if entry.get("conformer") == "gauche" else ""
+    how += "; heavy-atom bond lengths and angles pinned to experiment" if pins else ""
+    return [a.GetSymbol() for a in mol.GetAtoms()], np.array(conf.GetPositions(), float), how + f"; SMILES {entry['smiles']}"
+
+
+FORMULA = {"CH4": "CH4", "CO2": "CO2", "N2": "N2", "THF": "C4H8O", "R22": "CHClF2", "EtOH": "C2H6O", "Xe": "Xe", "NH": "C6H14"}
+
+
+def mass_centred(elements: list[str], xyz) -> list[list[float]]:
+    from rdkit import Chem
+
+    table = Chem.GetPeriodicTable()
+    xyz = np.asarray(xyz, float)
+    xyz = xyz - np.average(xyz, axis=0, weights=[table.GetAtomicWeight(e) for e in elements])
+    return [[round(float(v), 6) for v in row] for row in xyz]
+
+
+def catalogue(kept: dict) -> list[dict]:
+    """The catalogue molecules as rows of guests.json.
+
+    Without RDKit the rows already written are kept."""
+    try:
+        import rdkit  # noqa: F401
+        have = True
+    except ImportError:
+        have = False
+    data = json.loads(CATALOGUE.read_text(encoding="utf-8"))
+    rows = []
+    for e in data["molecules"]:
+        if not have:
+            if e["name"] not in kept:
+                raise SystemExit(f"{e['name']}: RDKit is needed to build it")
+            rows.append(kept[e["name"]])
+            continue
+        if e["geometry"] == "analytic":
+            el, xyz = analytic(e["build"])
+            source = "experimental gas-phase geometry: " + e.get("geometry_source", "tools/golden/guest_catalogue.json")
+        else:
+            el, xyz, source = from_smiles(e)
+            if e.get("experimental", {}).get("source"):
+                source += "; experiment: " + e["experimental"]["source"]
+        rows.append({"name": e["name"], "title": e["title"], "elements": list(el), "xyz": mass_centred(el, xyz), "source": source, "formula": e["formula"]})
+    return rows
+
+
 def main() -> int:
     golden = json.loads((ROOT / "fixtures/golden/guests/molecules.json").read_text())["molecules"]
     lab = json.loads((ROOT / "fixtures/golden/lab/validation.json").read_text())["molecules"]
@@ -88,6 +224,10 @@ def main() -> int:
     ]
     out = {"mass": MASS, "molecules": [{"name": name, "title": title, "elements": list(el), "xyz": centred(el, xyz), "source": source}
                                        for name, title, el, xyz, source in rows]}
+    kept = {m["name"]: m for m in json.loads(OUT.read_text(encoding="utf-8"))["molecules"]} if OUT.exists() else {}
+    for m in out["molecules"]:
+        m["formula"] = FORMULA[m["name"]]
+    out["molecules"] += catalogue(kept)
     OUT.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
     for m in out["molecules"]:
         xyz = np.array(m["xyz"])

@@ -165,6 +165,15 @@ impl Species {
         }
     }
 
+    /// Atomic number of an element, ion or isotope (`O`, `O-2`, `2H` and `D` alike); none for a
+    /// pseudo atom, which stands for a group.
+    pub fn atomic_number(&self) -> Option<u8> {
+        match self.kind {
+            Kind::Atom(e) => Some(e.z),
+            Kind::Pseudo(_) => None,
+        }
+    }
+
     /// Non-resonant X-ray form factor at `sq` = (sin θ / λ)², Å⁻².
     pub fn f0(&self, sq: f64) -> f64 {
         match self.kind {

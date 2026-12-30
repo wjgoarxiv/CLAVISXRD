@@ -7,6 +7,7 @@ import { arcball, centre, drawMolecule, ELEMENT_TOKEN, fitZoom, measure, mul, pi
 import { FORCE_FIELD_LABEL, FORCE_FIELDS, formula, KJ_PER_KCAL, type MolEditor } from "../molecule";
 import { h, type Child, type VNode } from "../ui/vdom";
 import { block, btn, facts, field, fmt, segmented, type Ctx } from "./common";
+import { guestChoice, guestInfo, guestFilter, guestSelect, type GuestList } from "./guests";
 
 const ELEMENTS = ["H", "C", "N", "O", "F", "S", "Cl", "Br"];
 
@@ -224,6 +225,7 @@ export function moleculePanel(c: Ctx): VNode {
   const { app } = c;
   const e = app.editor;
   const tool = app.molTool;
+  const fromGuest: GuestList = { slot: "molecule", scope: "molecule", name: "guest" };
   const start = h(
     "div",
     { class: "xrd-mol__start" },
@@ -233,12 +235,14 @@ export function moleculePanel(c: Ctx): VNode {
       field(t("moSmiles"), h("input", { class: "ui-input", name: "smiles", type: "text", spellcheck: "false", required: true, maxlength: 400, placeholder: "CCO" })),
       h("button", { class: "ui-btn ui-btn--sm", type: "submit", disabled: !!c.reg.available("molecule_new") }, t("moBuild")),
     ),
+    guestFilter(c, fromGuest),
     h(
       "form",
       { class: "xrd-form xrd-mol__line", cmd: { id: "molecule_new", args: (f: Record<string, string>) => ({ guest: f.guest }) } },
-      field(t("moGuest"), h("select", { class: "ui-select", name: "guest" }, app.molecules.map((m) => h("option", { value: m.name }, m.title ? `${m.name} · ${m.title}` : m.name)))),
+      field(t("moGuest"), guestSelect(c, fromGuest)),
       h("button", { class: "ui-btn ui-btn--sm", type: "submit", disabled: !!c.reg.available("molecule_new") }, t("moOpen")),
     ),
+    guestInfo(guestChoice(c, fromGuest).chosen),
     h("div", { class: "xrd-row" }, btn(c, "molecule_new", {}, t("moEmpty")), h("span", { class: "ui-meta" }, t("moFileHint"))),
   );
   if (!e) return h("div", { class: "xrd-wide", key: "molecule" }, block(t("moTitle"), start, h("p", { class: "ui-meta" }, t("moStart"))));

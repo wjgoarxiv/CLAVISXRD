@@ -259,7 +259,7 @@ const guestText = (n) => readFileSync(fileURLToPath(new URL(n, guestDir)), "utf8
 const known = guestText("a_truth.json");
 const library = mod.guest_molecules();
 const r22 = library.find((m) => m.name === "R22");
-check(library.length === 8 && r22.elements.length === r22.xyz.length, `guest_molecules: ${library.map((m) => m.name).join(", ")}`);
+check(library.slice(0, 8).map((m) => m.name).join(" ") === "CH4 CO2 N2 THF R22 EtOH Xe NH" && r22.elements.length === r22.xyz.length, `guest_molecules: ${library.length}, the first eight as before`);
 const knownPose = mod.guest_pose(known, "sI", "R22", "LC");
 const bare = mod.remove_guest(known, "sI", "R22", "LC");
 check(JSON.parse(bare).phases[0].bodies.length === JSON.parse(known).phases[0].bodies.length - 1, "remove_guest");

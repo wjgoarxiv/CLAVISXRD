@@ -389,15 +389,19 @@ export class TrajIndexer {
 if (Symbol.dispose) TrajIndexer.prototype[Symbol.dispose] = TrajIndexer.prototype.free;
 
 /**
- * Hold the Uiso of a method-A table in a project: `{project, applied}`.
+ * Put the Uiso of a method-A table into a project: `{project, applied}`. `options` is
+ * `{mode: "hold" | "start" | "limit", width: {relative: w} | {absolute: w}}`; without it the
+ * values are held, as before. `applied` says which parameters got which value and how, and is
+ * what `release_md_uiso` takes.
  * @param {string} project_json
  * @param {any} table
+ * @param {any} options
  * @returns {any}
  */
-export function apply_md_uiso(project_json, table) {
+export function apply_md_uiso(project_json, table, options) {
     const ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.apply_md_uiso(ptr0, len0, table);
+    const ret = wasm.apply_md_uiso(ptr0, len0, table, options);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -405,7 +409,8 @@ export function apply_md_uiso(project_json, table) {
 }
 
 /**
- * Project JSON with a guest moved to `pose`.
+ * Project JSON with a guest moved to `pose`. A pose that touches the host is applied all the same:
+ * `guest_contact` gives the warning for it.
  * @param {string} project_json
  * @param {string} phase
  * @param {string} guest
@@ -577,6 +582,59 @@ export function export_instprm(project_json) {
 }
 
 /**
+ * The refinement of a project JSON with points as a powder CIF: pattern, agreement factors, and
+ * per phase the structure, weight fraction, Bragg R factors and reflections.
+ * @param {string} project_json
+ * @returns {string}
+ */
+export function export_powder_cif(project_json) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.export_powder_cif(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * The reflections of every phase of a project JSON with points, as CSV.
+ * @param {string} project_json
+ * @returns {string}
+ */
+export function export_reflections(project_json) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.export_reflections(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * @param {number} handle
  */
 export function fit_cancel(handle) {
@@ -626,6 +684,73 @@ export function fit_run(handle, recipe_json, progress) {
     const ptr0 = passStringToWasm0(recipe_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.fit_run(val2, ptr0, len0, isLikeNone(progress) ? 0 : addToExternrefTable0(progress));
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * How near `guest` in `cage` comes to the host water: `{heavy: [label, Å] | null, contact: {atom,
+ * distance, limit} | null}`.
+ * @param {string} project_json
+ * @param {string} phase
+ * @param {string} guest
+ * @param {string} cage
+ * @returns {any}
+ */
+export function guest_clearance(project_json, phase, guest, cage) {
+    let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+    try {
+        ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(phase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(guest, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+        ptr3 = passStringToWasm0(cage, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len3 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.guest_clearance(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * The warning for `guest` in `cage` when a heavy atom of it is within 2 Å of a host oxygen, or null.
+ * @param {string} project_json
+ * @param {string} phase
+ * @param {string} guest
+ * @param {string} cage
+ * @returns {any}
+ */
+export function guest_contact(project_json, phase, guest, cage) {
+    let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3;
+    try {
+        ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(phase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+        ptr2 = passStringToWasm0(guest, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len2 = WASM_VECTOR_LEN;
+        ptr3 = passStringToWasm0(cage, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len3 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr3) { wasm.__wbindgen_free(ptr3, len3 * 1, 1); }
+        if (ptr2) { wasm.__wbindgen_free(ptr2, len2 * 1, 1); }
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.guest_contact(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
     if (ret[2]) {
         throw takeFromExternrefTable0(ret[1]);
     }
@@ -699,7 +824,9 @@ export function guest_hypothesis(project_json, phase, name, molecules) {
 }
 
 /**
- * The built-in guest molecules: `{name, title, elements, xyz}` with Cartesian Å about the centre of mass.
+ * The built-in guest molecules: `{name, title, elements, xyz}` with Cartesian Å about the centre of
+ * mass, and beside these `formula` and `source` (where the geometry comes from). An entry is
+ * still a molecule for the calls that take one: they read the first four keys and drop the others.
  * @returns {any}
  */
 export function guest_molecules() {
@@ -1217,7 +1344,8 @@ export function parse_structure(cif_text, block) {
 
 /**
  * Project JSON with `molecule` in every `cage` of `phase` at occupancy `theta`, as one rigid body at
- * the cage centre or at `pose`. With `replace`, atoms on the cage centre go first.
+ * the cage centre or at `pose`. With `replace`, atoms on the cage centre go first. A molecule that
+ * touches the host is placed all the same: `guest_contact` gives the warning for it.
  * @param {string} project_json
  * @param {string} phase
  * @param {string} cage
@@ -1295,6 +1423,22 @@ export function project_from_json(json) {
 }
 
 /**
+ * What reading `project_json` found worth telling: a list of sentences, as that a molecule of the
+ * project stands for a built-in guest of the same name. Empty for most projects.
+ * @param {string} project_json
+ * @returns {any}
+ */
+export function project_notes(project_json) {
+    const ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.project_notes(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Check a project object and return its JSON.
  * @param {any} project
  * @returns {string}
@@ -1316,6 +1460,41 @@ export function project_to_json(project) {
     } finally {
         wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
     }
+}
+
+/**
+ * The reflections of every phase of a project JSON with points: `[{phase, rf, rf2, counted,
+ * reflections: [{hkl, multiplicity, d, position, f2_obs, f2_calc}]}]`, the R factors in percent.
+ * @param {string} project_json
+ * @returns {any}
+ */
+export function reflection_table(project_json) {
+    const ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.reflection_table(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Take back the hold or the windows of an `applied` that `apply_md_uiso` returned:
+ * `{project, released}`. The MD values stay as the start of a refinement; with `restore` true the
+ * Uiso from before come back.
+ * @param {string} project_json
+ * @param {any} applied
+ * @param {boolean | null} [restore]
+ * @returns {any}
+ */
+export function release_md_uiso(project_json, applied, restore) {
+    const ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.release_md_uiso(ptr0, len0, applied, isLikeNone(restore) ? 0xFFFFFF : restore ? 1 : 0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**

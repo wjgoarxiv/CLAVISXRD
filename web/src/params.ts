@@ -53,7 +53,16 @@ export function freeCell(symbol: string): number[] {
   return { cubic: [0], hexagonal: [0, 2], tetragonal: [0, 2], orthorhombic: [0, 1, 2], other: [0, 1, 2, 3, 4, 5] }[crystalSystem(symbol)];
 }
 
-export const isH = (element: string) => element === "H" || element === "D";
+/** The element of a CIF type symbol: `O2-`, `O-2` and `OW` are oxygen, `H1+`, `2H`, `D` and `T` hydrogen, as in the engine. */
+export function element(type: string): string {
+  const s = type.trim().replace(/^[0-9]+/, "");
+  if (/^(D|T)([0-9+\-]|$)/.test(s)) return "H";
+  if (/^OW$/i.test(s)) return "O";
+  const m = /^[A-Za-z]{1,2}/.exec(s)?.[0] ?? "";
+  return m.slice(0, 1).toUpperCase() + m.slice(1).toLowerCase();
+}
+
+export const isH = (type: string) => element(type) === "H";
 
 /** Atom indices of phase `p` in a cage group. */
 export function guestAtoms(project: Project, p: number): Set<number> {
@@ -62,7 +71,7 @@ export function guestAtoms(project: Project, p: number): Set<number> {
   return new Set(ph.atoms.flatMap((a, i) => (labels.has(a.label) ? [i] : [])));
 }
 
-const isHostO = (type: string) => type === "O" || type === "Wa";
+export const isHostO = (type: string) => type === "Wa" || element(type) === "O";
 
 export function parameters(project: Project): Param[] {
   const h = project.histogram;

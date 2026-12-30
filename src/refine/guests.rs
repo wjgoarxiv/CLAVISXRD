@@ -11,7 +11,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cell::Cell;
-use crate::refine::cages::{cages_per_cell, guest_name, hydrate_constraints, is_h};
+use crate::md_thermal::CAGE_RADIUS;
+use crate::refine::cages::{cages_per_cell, guest_name, host, hydrate_constraints, is_h};
+use crate::refine::gates::contact_limits;
 use crate::refine::model::{Atom, CageGroup, Constraint, Phase, Project};
 use crate::refine::params::ParamId;
 use crate::refine::rigid::RigidBody;
@@ -125,13 +127,56 @@ impl Molecule {
     }
 }
 
-/// The built-in molecules (`tools/golden/make_guest_library.py`).
+/// A built-in molecule with its sum formula and where its geometry comes from. The list saves
+/// building a common guest by hand and says nothing about where a guest belongs: any molecule can
+/// go into any cage, and that choice is the user's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    pub elements: Vec<String>,
+    pub xyz: Vec<[f64; 3]>,
+    /// Sum formula.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    /// Where the geometry comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl LibraryEntry {
+    /// The molecule alone, as a project or `place_guest` takes it.
+    pub fn molecule(&self) -> Molecule {
+        Molecule { name: self.name.clone(), title: self.title.clone(), elements: self.elements.clone(), xyz: self.xyz.clone() }
+    }
+}
+
+/// The built-in molecules with formula and the source of their geometry (`tools/golden/make_guest_library.py`).
+/// Keys of `guests.json` that are not fields of [`LibraryEntry`] are ignored.
+pub fn library_info() -> Vec<LibraryEntry> {
+    #[derive(Deserialize)]
+    struct File {
+        molecules: Vec<LibraryEntry>,
+    }
+    serde_json::from_str::<File>(LIBRARY).expect("guests.json is checked by the tests").molecules
+}
+
+/// The built-in molecules (`tools/golden/make_guest_library.py`), without the formula and
+/// source that [`library_info`] carries: a [`Molecule`] has no field for them.
 pub fn library() -> Vec<Molecule> {
     #[derive(Deserialize)]
     struct File {
         molecules: Vec<Molecule>,
     }
     serde_json::from_str::<File>(LIBRARY).expect("guests.json is checked by the tests").molecules
+}
+
+/// The molecule called `name`: the project's own first, then one of `given`, then the built-in
+/// one. A project molecule under the name of a built-in one stands for it wherever the name is
+/// looked up, so that a project keeps its own geometry when the built-in list grows.
+pub fn find_molecule(project: &Project, given: &[Molecule], name: &str) -> Option<Molecule> {
+    project.molecules.iter().chain(given).find(|m| m.name == name).cloned().or_else(|| library().into_iter().find(|m| m.name == name))
 }
 
 /// Where a molecule sits in its cage: the Cartesian offset (Å) of its centre of mass from the cage
@@ -169,6 +214,41 @@ fn site<'a>(project: &'a Project, phase: &str, cage: &str) -> Result<Site<'a>, S
 }
 
 impl Site<'_> {
+    /// Length (Å) of a difference of fractional positions, the nearest image taken.
+    fn apart(&self, a: [f64; 3], b: [f64; 3]) -> f64 {
+        let v = self.cell.vectors();
+        let d: [f64; 3] = std::array::from_fn(|k| (a[k] - b[k]) - (a[k] - b[k]).round());
+        (0..3).map(|k| (d[0] * v[0][k] + d[1] * v[1][k] + d[2] * v[2][k]).powi(2)).sum::<f64>().sqrt()
+    }
+
+    /// The host oxygens of the cell, each with its label.
+    fn water<'p>(&self, project: &'p Project) -> Result<Vec<(&'p str, [f64; 3])>, String> {
+        let atoms = &project.phases[self.p].atoms;
+        Ok(host(project, self.p)?.0.into_iter().flat_map(|o| expand_site(&self.ops, atoms[o].xyz, SITE_TOLERANCE).into_iter().map(move |x| (atoms[o].label.as_str(), x))).collect())
+    }
+
+    /// The tabulated centre has to be a void of this host: a structure in another origin setting
+    /// has a framework oxygen there. A framework oxygen is one with two or more oxygens at a
+    /// hydrogen-bond distance (2.4 to 3.1 Å); an oxygen without them near the centre is that of a
+    /// guest a CIF brought along in no cage group (the O of THF), which is no reason to refuse.
+    /// A phase without host oxygens has nothing to tell.
+    fn void(&self, project: &Project, cage: &str) -> Result<(), String> {
+        let water = self.water(project)?;
+        let networked = |x: [f64; 3]| water.iter().filter(|(_, y)| (2.4..3.1).contains(&self.apart(x, *y))).count() >= 2;
+        let nearest = water.iter().map(|(label, x)| (self.apart(self.centre, *x), *label, *x)).filter(|(d, _, x)| *d < CAGE_RADIUS && networked(*x)).min_by(|a, b| a.0.total_cmp(&b.0));
+        match nearest {
+            Some((d, label, _)) => {
+                let framework = self.phase.framework.as_deref().unwrap_or_default();
+                let [x, y, z] = self.centre;
+                Err(format!(
+                    "phase {}: the centre of cage {cage} of {framework} ({x:.3}, {y:.3}, {z:.3}) is {d:.2} Å from the framework oxygen {label}, so it is no cage of this structure (a void has no framework oxygen within {CAGE_RADIUS} Å): the phase is not in the standard setting of {framework}, as a CIF with the other origin choice",
+                    self.phase.name
+                ))
+            }
+            None => Ok(()),
+        }
+    }
+
     fn origin(&self, pose: &Pose) -> Result<[f64; 3], String> {
         let length = pose.quaternion.iter().map(|q| q * q).sum::<f64>().sqrt();
         if !(pose.offset.iter().all(|v| v.is_finite()) && length.is_finite() && length > 1e-12) {
@@ -191,12 +271,92 @@ fn group_of(project: &Project, phase: &str, guest: &str, cage: &str) -> Result<u
         .ok_or_else(|| format!("phase {phase}: no guest {guest} in cage {cage}"))
 }
 
+/// A guest atom that is nearer to a host oxygen than its kind may come.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Contact {
+    pub atom: String,
+    /// Å, to the nearest host oxygen, symmetry copies and neighbouring cells included.
+    pub distance: f64,
+    /// Å: [`crate::refine::gates::CONTACT_HEAVY`], or [`crate::refine::gates::CONTACT_H`] for a hydrogen on O or N.
+    pub limit: f64,
+}
+
+/// How near a guest comes to the host water.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Clearance {
+    /// The heavy (non-hydrogen) guest atom nearest to a host oxygen and that distance, Å. None
+    /// when the phase has no host oxygen.
+    pub heavy: Option<(String, f64)>,
+    /// The atom furthest inside its contact limit, hydrogens included: the wall of the pose search
+    /// and of the `guest_contact` gate. None when every atom keeps its limit.
+    pub contact: Option<Contact>,
+}
+
+/// Distances of the atoms `labels` of `phase` (one guest molecule) to the host oxygens.
+pub fn clearance(project: &Project, phase: &str, labels: &[String]) -> Result<Clearance, String> {
+    let p = project.phases.iter().position(|ph| ph.name == phase).ok_or_else(|| format!("no phase {phase:?}"))?;
+    let ph = &project.phases[p];
+    let [a, b, c, al, be, ga] = ph.cell;
+    let cell = Cell::from_parameters(a, b, c, al, be, ga).map_err(|e| format!("phase {phase}: {e}"))?;
+    let ops = space_group(&ph.space_group).ok_or_else(|| format!("phase {phase}: unknown space group {:?}", ph.space_group))?.full_ops();
+    let s = Site { p, phase: ph, cell, ops, centre: [0.0; 3], cages: 0.0 };
+    let water = s.water(project)?;
+    let atoms: Vec<&Atom> = labels.iter().filter_map(|l| ph.atoms.iter().find(|a| a.label == *l)).collect();
+    let elements: Vec<&str> = atoms.iter().map(|a| a.element.as_str()).collect();
+    // The molecule as its rigid body has it; atoms written one by one are taken where they are.
+    let v = s.cell.vectors();
+    let shape: Vec<[f64; 3]> = match ph.bodies.iter().find(|b| b.atoms == labels) {
+        Some(body) => body.xyz.clone(),
+        None => atoms.iter().map(|a| std::array::from_fn(|k| (0..3).map(|i| a.xyz[i] * v[i][k]).sum())).collect(),
+    };
+    let mut out = Clearance { heavy: None, contact: None };
+    for (a, limit) in atoms.iter().zip(contact_limits(&elements, &shape)) {
+        let least = water.iter().map(|(_, w)| s.apart(a.xyz, *w)).fold(f64::INFINITY, f64::min);
+        if !least.is_finite() {
+            continue;
+        }
+        if !is_h(&a.element) && out.heavy.as_ref().is_none_or(|h| least < h.1) {
+            out.heavy = Some((a.label.clone(), least));
+        }
+        if least < limit && out.contact.as_ref().is_none_or(|w| least - limit < w.distance - w.limit) {
+            out.contact = Some(Contact { atom: a.label.clone(), distance: least, limit });
+        }
+    }
+    Ok(out)
+}
+
+/// [`clearance`] of `guest` in `cage`.
+pub fn guest_clearance(project: &Project, phase: &str, guest: &str, cage: &str) -> Result<Clearance, String> {
+    clearance(project, phase, &project.cages[group_of(project, phase, guest, cage)?].atoms)
+}
+
+/// The warning for a guest with an atom nearer to a host oxygen than its contact limit
+/// ([`Clearance::contact`], the wall of the pose search and of the builder's orientations); None
+/// when it keeps clear. A warning and no refusal: where a guest goes is the user's choice, and a
+/// start that touches the host can still be turned, moved or searched.
+pub fn contact_message(project: &Project, phase: &str, guest: &str, cage: &str, labels: &[String]) -> Result<Option<String>, String> {
+    Ok(clearance(project, phase, labels)?.contact.map(|c| {
+        format!(
+            "phase {phase}: {guest} in cage {cage}: atom {} is {:.2} Å from a host oxygen, nearer than {} Å, closer than a molecule sits; turn or move it, or run the pose search",
+            c.atom, c.distance, c.limit
+        )
+    }))
+}
+
+/// [`contact_message`] of `guest` in `cage` as it stands in the project.
+pub fn guest_contact(project: &Project, phase: &str, guest: &str, cage: &str) -> Result<Option<String>, String> {
+    let labels = project.cages[group_of(project, phase, guest, cage)?].atoms.clone();
+    contact_message(project, phase, guest, cage, &labels)
+}
+
 /// Add `molecule` to every `cage` of `phase` at occupancy `theta`: its atoms (labels
 /// `<guest>_<cage>_<element><n>`), one rigid body with its origin at the cage centre plus the
 /// pose's offset, a cage group, and the hydrate equations that keep it one molecule. With
 /// `replace`, atoms sitting on that cage's centre and the guest a built-in reference put in that
 /// cage go first. The guests of a cage may not add up to more than one molecule; one that joins a
-/// cage marked full has to fill it.
+/// cage marked full has to fill it. The cage centre has to be a void of the host. Contacts of the
+/// molecule with the host are not judged here: [`contact_message`] words the warning, and the builder tries
+/// orientations with this one.
 /// Returns the new labels; on an error the project is as it was.
 pub fn place_guest(
     project: &mut Project,
@@ -213,6 +373,7 @@ pub fn place_guest(
         remove_placeholders(&mut next, phase, cage)?;
     }
     let s = site(&next, phase, cage)?;
+    s.void(&next, cage)?;
     if !(0.0..=1.0).contains(&theta) {
         return Err(format!("{phase}/{name}: cage occupancy θ = {theta} must be between 0 and 1"));
     }
@@ -309,13 +470,14 @@ const HYPOTHESES: [(&str, Template); 3] = [
 /// Build the guests of `phase` after a named template: each molecule at its cage centre in place
 /// of whatever sits there, the cage groups, and the hydrate equations that are not there yet. A
 /// cage two guests share is marked full, which adds Σθ = 1 for it. `molecules` must hold the
-/// template's guests by name. On an error the project is as it was.
+/// template's guests by name; a molecule of the project's own under that name comes first. On an
+/// error the project is as it was.
 pub fn hypothesis(project: &mut Project, phase: &str, name: &str, molecules: &[Molecule]) -> Result<(), String> {
     let names = || HYPOTHESES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
     let (_, template) = HYPOTHESES.iter().find(|(n, _)| *n == name).ok_or_else(|| format!("no hypothesis {name:?}; there are {}", names()))?;
     let mut next = project.clone();
     for &(guest, cage, theta) in template.iter() {
-        let molecule = molecules.iter().find(|m| m.name == guest).ok_or_else(|| format!("hypothesis {name}: no molecule {guest} given"))?;
+        let molecule = project.molecules.iter().chain(molecules).find(|m| m.name == guest).ok_or_else(|| format!("hypothesis {name}: no molecule {guest} given"))?;
         place_guest(&mut next, phase, cage, molecule, theta, &Pose::default(), true)?;
     }
     for &(guest, cage, _) in template.iter() {
@@ -438,11 +600,13 @@ pub fn pose_of(project: &Project, phase: &str, guest: &str, cage: &str) -> Resul
 }
 
 /// Move `guest` in `cage` to `pose`: the body's origin and orientation are rewritten and a turn
-/// refined earlier is dropped. Each atom keeps its number per cell, so θ stays.
+/// refined earlier is dropped. Each atom keeps its number per cell, so θ stays. The cage centre has
+/// to be a void of the host; contacts with the host give the warning of [`guest_contact`].
 pub fn apply_pose(project: &mut Project, phase: &str, guest: &str, cage: &str, pose: &Pose) -> Result<(), String> {
     let labels = project.cages[group_of(project, phase, guest, cage)?].atoms.clone();
     hydrate_constraints(project)?;
     let s = site(project, phase, cage)?;
+    s.void(project, cage)?;
     let origin = s.origin(pose).map_err(|e| format!("{phase}/{guest}_{cage}: {e}"))?;
     let p = s.p;
     let ph = &mut project.phases[p];

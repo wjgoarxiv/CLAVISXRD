@@ -15,7 +15,7 @@ pub mod uiso;
 use serde::{Deserialize, Serialize};
 
 use crate::cell::Cell;
-use crate::refine::cages::is_h;
+use crate::refine::cages::{is_h, is_o};
 use crate::refine::model::{CageGroup, Phase};
 use crate::symmetry::{expand_site, space_group, SymOp, SITE_TOL};
 use crate::traj::topo::{Class, Periodic, Topology};
@@ -30,7 +30,7 @@ const ANGLE_TOL: f64 = 1.5;
 /// Largest rms distance (Å) of the MD water oxygens from the reference sites.
 const ALIGN_RMS: f64 = 0.65;
 /// Nearest oxygen that still leaves room for a guest, Å.
-const CAGE_RADIUS: f64 = 3.0;
+pub(crate) const CAGE_RADIUS: f64 = 3.0;
 /// Largest rms difference (Å) between the bond lengths of a molecule and of its reference.
 const MATCH_RMS: f64 = 0.3;
 
@@ -183,7 +183,7 @@ impl Reference {
             .atoms
             .iter()
             .enumerate()
-            .filter(|(i, a)| a.element == "O" && !guest(*i))
+            .filter(|(i, a)| is_o(&a.element) && !guest(*i))
             .flat_map(|(_, a)| expand_site(&ops, a.xyz, SITE_TOL))
             .collect();
         if oxygen.is_empty() {

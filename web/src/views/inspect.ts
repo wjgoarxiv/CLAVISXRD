@@ -5,6 +5,7 @@ import { FRAMEWORKS, guestRows, SEMI } from "../params";
 import { DEFAULT_LIMITS, isTof, points, type Limit, type Project } from "../project";
 import { h, type Child, type VNode } from "../ui/vdom";
 import { builderArgs, formRows, GUEST_ROWS } from "../workflow";
+import { guestChoice, guestInfo, guestFilter, guestSelect, type GuestList } from "./guests";
 import { moleculePanel } from "./molecule";
 import { block, btn, check, empty, facts, field, fmt, num, number, row, segmented, select, table, type Ctx } from "./common";
 
@@ -233,7 +234,8 @@ function builder(c: Ctx): Child[] {
     if (field === "guest" && formRows[err.row ?? -1] !== k) return null;
     return h("p", { class: "ui-callout ui-callout--negative xrd-line-error", role: "alert" }, err.message);
   };
-  const molecules: [string, string][] = [["", t("buNoGuest")], ...c.app.molecules.map((m) => [m.name, m.title ? `${m.name} · ${m.title}` : m.name] as [string, string])];
+  // The framework is chosen in this form and not known before it is sent: the list is in the library's own order.
+  const list = (k: number): GuestList => ({ slot: `build${k}`, scope: "build", name: `molecule${k}`, none: t("buNoGuest"), label: t("buMoleculeOf", { n: k + 1 }) });
   const options = (list: [string, string][]) => list.map(([v, label]) => h("option", { value: v }, label));
   return [
     wide(
@@ -252,15 +254,17 @@ function builder(c: Ctx): Child[] {
           "fieldset",
           { class: "xrd-set-row" },
           h("legend", { class: "ui-field__label" }, t("buGuests")),
+          guestFilter(c, list(0)),
           Array.from({ length: GUEST_ROWS }, (_, k) => [
             h(
               "div",
               { class: "xrd-guest-row", key: `g${k}` },
-              h("select", { class: "ui-select", name: `molecule${k}`, "aria-label": t("buMoleculeOf", { n: k + 1 }) }, options(molecules)),
+              guestSelect(c, list(k)),
               h("select", { class: "ui-select", name: `cage${k}`, "aria-label": t("buCageOf", { n: k + 1 }) }, options(["SC", "MC", "LC"].map((x) => [x, x]))),
               h("input", { class: "ui-input xrd-num", name: `theta${k}`, type: "number", min: 0, max: 1, step: "any", value: "1", "aria-label": t("buThetaOf", { n: k + 1 }) }),
               h("label", { class: "ui-check" }, h("input", { type: "checkbox", name: `full${k}` }), h("span", null, t("buFull"))),
             ),
+            guestInfo(guestChoice(c, list(k)).chosen),
             on("guest", k),
           ]),
           h("span", { class: "ui-meta" }, t("buGuestsHint")),
@@ -280,6 +284,7 @@ function guests(c: Ctx, i: number): VNode {
   const cages = Object.keys(FRAMEWORKS[ph.framework ?? ""] ?? {});
   if (!cages.length) return wide(t("guTitle"), h("p", { class: "ui-meta" }, t("guNoFramework")));
   const rows = guestRows(p, ph);
+  const list: GuestList = { slot: "place", scope: "place", name: "molecule" };
   return wide(
     t("guTitle"),
     rows.length
@@ -311,6 +316,7 @@ function guests(c: Ctx, i: number): VNode {
           }),
         )
       : h("p", { class: "ui-meta" }, t("guNone")),
+    guestFilter(c, list),
     h(
       "form",
       {
@@ -321,9 +327,10 @@ function guests(c: Ctx, i: number): VNode {
       h(
         "div",
         { class: "xrd-pair" },
-        field(t("guMolecule"), h("select", { class: "ui-select", name: "molecule" }, c.app.molecules.map((m) => h("option", { value: m.name }, m.title ? `${m.name} · ${m.title}` : m.name)))),
+        field(t("guMolecule"), guestSelect(c, list)),
         field(t("inCage"), h("select", { class: "ui-select", name: "cage" }, cages.map((n) => h("option", { value: n }, n)))),
       ),
+      guestInfo(guestChoice(c, list).chosen),
       field(t("guTheta"), h("input", { class: "ui-input xrd-num", name: "theta", type: "number", step: "any", min: 0, value: "1", required: true })),
       h("label", { class: "ui-check" }, h("input", { type: "checkbox", name: "replace", defaultChecked: p.cages.some((g) => g.phase === ph.name && !g.guest) }), h("span", null, t("guReplace"))),
       h("button", { class: "ui-btn ui-btn--sm", type: "submit", disabled: !!c.reg.available("place_guest"), title: c.reg.available("place_guest") ? t(c.reg.available("place_guest")!) : null }, t("guAdd")),
